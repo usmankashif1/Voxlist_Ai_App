@@ -645,7 +645,10 @@ const HomeScreen = () => {
                         <TaskCard
                             task={item}
                             dateLabel={section.dateLabel ?? getTaskDateLabel(item.dueDate, currentDate)}
-                            onPress={task => navigation.navigate('TaskDetails', { taskId: task.id })}
+                            onPress={task => navigation.navigate('TaskDetails', {
+                                taskId: task.id,
+                                initialTask: task,
+                            })}
                             onLongPress={setTaskActionTask}
                             onComplete={handleCompleteTask}
                             selectionMode={isSelectingOverdueTasks && !item.isCompleted}

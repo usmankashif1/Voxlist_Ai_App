@@ -18,6 +18,7 @@ import { ANDROID_CHANNEL_ID } from '../../../core/permissions/permissionService'
 import {
     deleteStoredTask,
     getStoredTasks,
+    getStoredTaskById,
     insertTasks,
     updateStoredTask,
     updateStoredTasks,
@@ -36,6 +37,10 @@ import type { ExtractedTask, Task } from '../home.types';
 const restoredAndroidAlarmOwners = new Set<string | null>();
 let reminderReconciliationQueue: Promise<void> = Promise.resolve();
 let startupSplashHidden = false;
+const pendingLocalTaskUpdates = new Map<string, Task>();
+
+const mergePendingLocalTaskUpdates = (tasks: Task[]): Task[] =>
+    tasks.map(task => pendingLocalTaskUpdates.get(task.id) ?? task);
 
 const hideStartupSplash = (): void => {
     if (startupSplashHidden) return;
@@ -46,7 +51,7 @@ const hideStartupSplash = (): void => {
     });
 };
 
-const scheduleAndStoreReminder = async (task: Task) => {
+const scheduleAndStoreReminder = async (task: Task, ownerId: string | null) => {
     const scheduledReminder = await scheduleTaskReminder(task);
     if (!scheduledReminder) return null;
 
@@ -54,6 +59,7 @@ const scheduleAndStoreReminder = async (task: Task) => {
         const saved = await updateStoredTaskNotificationId(
             task,
             scheduledReminder.notificationId,
+            ownerId,
         );
         if (saved) {
             if (Platform.OS === 'android') notifyReminderEligibleTaskSaved();
@@ -84,6 +90,7 @@ interface ReminderReconciliationResult {
 const reconcileTaskRemindersNow = async (
     tasks: Task[],
     restoreAndroidAlarms: boolean,
+    ownerId: string | null,
 ): Promise<ReminderReconciliationResult> => {
     const [scheduledNotifications, notificationPermission] = await Promise.all([
         getAllScheduledNotificationsAsync(),
@@ -116,7 +123,7 @@ const reconcileTaskRemindersNow = async (
         if (!shouldSchedule) {
             if (scheduledForTask.length || task.notificationId) {
                 const taskWithoutReminder = { ...task, notificationId: null };
-                const saved = await updateStoredTaskNotificationId(task, null);
+                const saved = await updateStoredTaskNotificationId(task, null, ownerId);
                 if (!saved) {
                     throw new Error(`Could not clear reminder state for task ${task.id}.`);
                 }
@@ -165,6 +172,7 @@ const reconcileTaskRemindersNow = async (
                 const saved = await updateStoredTaskNotificationId(
                     task,
                     currentNotification.identifier,
+                    ownerId,
                 );
                 if (!saved) {
                     throw new Error(`Could not save reminder state for task ${task.id}.`);
@@ -186,7 +194,7 @@ const reconcileTaskRemindersNow = async (
         }
 
         try {
-            const scheduledReminder = await scheduleAndStoreReminder(task);
+            const scheduledReminder = await scheduleAndStoreReminder(task, ownerId);
             if (!scheduledReminder) {
                 reconciledTasks.push(task);
                 continue;
@@ -243,7 +251,11 @@ const reconcileTaskReminders = async (
         const restoreAndroidAlarms = Platform.OS === 'android'
             && !restoredAndroidAlarmOwners.has(userId);
         const latestTasks = await getStoredTasks(userId);
-        const result = await reconcileTaskRemindersNow(latestTasks, restoreAndroidAlarms);
+        const result = await reconcileTaskRemindersNow(
+            mergePendingLocalTaskUpdates(latestTasks),
+            restoreAndroidAlarms,
+            userId,
+        );
         if (restoreAndroidAlarms) restoredAndroidAlarmOwners.add(userId);
         return result;
     } finally {
@@ -251,13 +263,17 @@ const reconcileTaskReminders = async (
     }
 };
 
-const useTasks = () => {
+const useTasks = (taskId?: string, initialTask?: Task) => {
     const { profile, isProfileLoading } = useAppSelector(selectAuth);
     const userId = profile && !profile.isAnonymous
         ? profile.userId
         : null;
-    const [items, setItems] = useState<Task[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [items, setItems] = useState<Task[]>(
+        initialTask && (!taskId || initialTask.id === taskId) ? [initialTask] : [],
+    );
+    const [loading, setLoading] = useState(
+        initialTask && (!taskId || initialTask.id === taskId) ? false : true,
+    );
     const [error, setError] = useState<string | null>(null);
     const reloadInFlight = useRef<Promise<void> | null>(null);
     const reloadRevision = useRef(0);
@@ -277,12 +293,21 @@ const useTasks = () => {
                 reloadRequested.current = false;
                 const revision = reloadRevision.current;
                 try {
-                    const storedTasks = await getStoredTasks(userId);
+                    const storedTasks = taskId
+                        ? await getStoredTaskById(taskId, userId).then(task =>
+                            task ? [task] : [],
+                        )
+                        : await getStoredTasks(userId);
                     if (revision !== reloadRevision.current) continue;
-                    setItems(storedTasks);
+                    setItems(mergePendingLocalTaskUpdates(storedTasks));
                     setLoading(false);
                     hideStartupSplash();
                     try {
+                        if (taskId) {
+                            setLoading(false);
+                            hideStartupSplash();
+                            continue;
+                        }
                         const result = await reconcileTaskReminders(userId);
                         if (revision !== reloadRevision.current) continue;
                         setError(result.error);
@@ -307,7 +332,7 @@ const useTasks = () => {
         return operation.finally(() => {
             if (reloadInFlight.current === operation) reloadInFlight.current = null;
         });
-    }, [isProfileLoading, userId]);
+    }, [isProfileLoading, taskId, userId]);
 
     const invalidatePendingReload = useCallback(() => {
         if (!reloadInFlight.current) return;
@@ -370,13 +395,15 @@ const useTasks = () => {
             ),
             notificationId: null,
         };
+        pendingLocalTaskUpdates.set(updatedTask.id, taskWithoutReminder);
         invalidatePendingReload();
         setItems(current => current.map(task => (
             task.id === updatedTask.id ? taskWithoutReminder : task
         )));
         try {
-            await updateStoredTask(taskWithoutReminder);
+            await updateStoredTask(taskWithoutReminder, userId);
         } catch (saveError) {
+            pendingLocalTaskUpdates.delete(updatedTask.id);
             if (existingTask) {
                 setItems(current => current.map(task => (
                     task.id === existingTask.id ? existingTask : task
@@ -386,10 +413,29 @@ const useTasks = () => {
             setError("We couldn't save your changes. Please try again.");
             return false;
         }
+
+        try {
+            const reconciliation = await reconcileTaskReminders(userId);
+            pendingLocalTaskUpdates.delete(updatedTask.id);
+            setItems(current => current.map(task => (
+                task.id === updatedTask.id
+                    ? reconciliation.tasks.find(item => item.id === updatedTask.id) ?? taskWithoutReminder
+                    : task
+            )));
+            setError(reconciliation.error);
+        } catch (reconciliationError) {
+            pendingLocalTaskUpdates.delete(updatedTask.id);
+            setItems(current => current.map(task => (
+                task.id === updatedTask.id ? taskWithoutReminder : task
+            )));
+            console.error('Could not reconcile the edited task reminder.', reconciliationError);
+            setError("We couldn't restore the updated reminder. The task is saved, but the reminder may need to be restored.");
+        }
+
         notifyTaskChanges();
         requestSync();
         return true;
-    }, [items, invalidatePendingReload, requestSync]);
+    }, [items, invalidatePendingReload, requestSync, userId]);
 
     const updateTasks = useCallback(async (updatedTasks: Task[]) => {
         if (!updatedTasks.length) return true;
@@ -413,7 +459,7 @@ const useTasks = () => {
         setItems(current => current.map(task => updatedTasksById.get(task.id) ?? task));
 
         try {
-            await updateStoredTasks(normalizedTasks);
+            await updateStoredTasks(normalizedTasks, userId);
         } catch (saveError) {
             setItems(current => current.map(task => previousTasks.get(task.id) ?? task));
             console.error('Could not save task changes.', saveError);
@@ -439,7 +485,7 @@ const useTasks = () => {
         )));
 
         try {
-            await updateStoredTask(updatedTask);
+            await updateStoredTask(updatedTask, userId);
         } catch (updateError) {
             setItems(current => current.map(item => (
                 item.id === task.id ? task : item
@@ -472,7 +518,7 @@ const useTasks = () => {
         )));
 
         try {
-            await updateStoredSubtaskCompletion(task, completedSubtasks);
+            await updateStoredSubtaskCompletion(task, completedSubtasks, userId);
         } catch (updateError) {
             setItems(current => current.map(item => {
                 if (
@@ -499,7 +545,7 @@ const useTasks = () => {
         setItems(current => current.filter(item => item.id !== task.id));
         notifyTaskChanges({ type: 'deleted', taskId: task.id });
         try {
-            await deleteStoredTask(task.id);
+            await deleteStoredTask(task.id, userId);
         } catch (deleteError) {
             setItems(current => current.some(item => item.id === task.id)
                 ? current

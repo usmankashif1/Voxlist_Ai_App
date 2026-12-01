@@ -181,6 +181,23 @@ export const getStoredTasks = async (userId: string | null): Promise<Task[]> => 
     return rows.map(toTask);
 };
 
+export const getStoredTaskById = async (
+    taskId: string,
+    userId: string | null,
+): Promise<Task | null> => {
+    const database = await getDatabase();
+    const row = await database.getFirstAsync<SyncTaskRow>(
+        userId
+            ? `SELECT * FROM tasks
+                WHERE id = ? AND is_deleted = 0
+                AND (owner_id = ? OR owner_id IS NULL)`
+            : `SELECT * FROM tasks
+                WHERE id = ? AND is_deleted = 0 AND owner_id IS NULL`,
+        ...(userId ? [taskId, userId] : [taskId]),
+    );
+    return row ? toTask(row) : null;
+};
+
 export const insertTasks = async (
     drafts: ExtractedTask[],
     userId: string | null,
@@ -225,7 +242,10 @@ export const insertTasks = async (
     return tasks;
 };
 
-export const updateStoredTask = async (task: Task): Promise<void> => {
+export const updateStoredTask = async (
+    task: Task,
+    ownerId: string | null,
+): Promise<void> => {
     const database = await getDatabase();
     await database.runAsync(
         `UPDATE tasks SET
@@ -233,7 +253,8 @@ export const updateStoredTask = async (task: Task): Promise<void> => {
             reminder_enabled = ?, priority = ?, date_ambiguous = ?,
             ambiguity_note = ?, is_completed = ?, notification_id = ?,
             sync_status = 'pending', updated_at = ?
-        WHERE id = ?`,
+        WHERE id = ? AND is_deleted = 0
+        ${ownerId ? 'AND (owner_id = ? OR owner_id IS NULL)' : 'AND owner_id IS NULL'}`,
         task.title,
         JSON.stringify(task.subtasks),
         JSON.stringify(normalizeCompletedSubtasks(task.completedSubtasks, task.subtasks)),
@@ -247,10 +268,14 @@ export const updateStoredTask = async (task: Task): Promise<void> => {
         task.notificationId,
         new Date().toISOString(),
         task.id,
+        ...(ownerId ? [ownerId] : []),
     );
 };
 
-export const updateStoredTasks = async (tasks: Task[]): Promise<void> => {
+export const updateStoredTasks = async (
+    tasks: Task[],
+    ownerId: string | null,
+): Promise<void> => {
     const database = await getDatabase();
     const updatedAt = new Date().toISOString();
 
@@ -262,7 +287,8 @@ export const updateStoredTasks = async (tasks: Task[]): Promise<void> => {
                     reminder_enabled = ?, priority = ?, date_ambiguous = ?,
                     ambiguity_note = ?, is_completed = ?, notification_id = ?,
                     sync_status = 'pending', updated_at = ?
-                WHERE id = ? AND is_deleted = 0`,
+                WHERE id = ? AND is_deleted = 0
+                ${ownerId ? 'AND (owner_id = ? OR owner_id IS NULL)' : 'AND owner_id IS NULL'}`,
                 task.title,
                 JSON.stringify(task.subtasks),
                 JSON.stringify(normalizeCompletedSubtasks(task.completedSubtasks, task.subtasks)),
@@ -276,6 +302,7 @@ export const updateStoredTasks = async (tasks: Task[]): Promise<void> => {
                 task.notificationId,
                 updatedAt,
                 task.id,
+                ...(ownerId ? [ownerId] : []),
             );
             if (result.changes !== 1) {
                 throw new Error(`Could not update task ${task.id}.`);
@@ -287,6 +314,7 @@ export const updateStoredTasks = async (tasks: Task[]): Promise<void> => {
 export const updateStoredTaskNotificationId = async (
     task: Task,
     notificationId: string | null,
+    ownerId: string | null,
 ): Promise<boolean> => {
     const database = await getDatabase();
     const result = await database.runAsync(
@@ -294,7 +322,8 @@ export const updateStoredTaskNotificationId = async (
         WHERE id = ? AND is_deleted = 0 AND title = ? AND subtasks = ?
         AND due_date IS ? AND due_time IS ? AND reminder_enabled = ?
         AND priority = ? AND date_ambiguous = ? AND ambiguity_note IS ?
-        AND is_completed = ?`,
+        AND is_completed = ?
+        ${ownerId ? 'AND (owner_id = ? OR owner_id IS NULL)' : 'AND owner_id IS NULL'}`,
         notificationId,
         task.id,
         task.title,
@@ -306,6 +335,7 @@ export const updateStoredTaskNotificationId = async (
         task.dateAmbiguous ? 1 : 0,
         task.ambiguityNote ?? null,
         task.isCompleted ? 1 : 0,
+        ...(ownerId ? [ownerId] : []),
     );
     return result.changes > 0;
 };
@@ -313,39 +343,55 @@ export const updateStoredTaskNotificationId = async (
 export const updateStoredSubtaskCompletion = async (
     task: Task,
     completedSubtasks: boolean[],
+    ownerId: string | null,
 ): Promise<void> => {
     const database = await getDatabase();
     const result = await database.runAsync(
         `UPDATE tasks SET
             completed_subtasks = ?, sync_status = 'pending', updated_at = ?
-        WHERE id = ? AND subtasks = ? AND is_deleted = 0`,
+        WHERE id = ? AND subtasks = ? AND is_deleted = 0
+        ${ownerId ? 'AND (owner_id = ? OR owner_id IS NULL)' : 'AND owner_id IS NULL'}`,
         JSON.stringify(normalizeCompletedSubtasks(completedSubtasks, task.subtasks)),
         new Date().toISOString(),
         task.id,
         JSON.stringify(task.subtasks),
+        ...(ownerId ? [ownerId] : []),
     );
     if (result.changes === 0) {
         throw new Error('This task changed. Refresh it and try again.');
     }
 };
 
-export const deleteStoredTask = async (id: string): Promise<void> => {
+export const deleteStoredTask = async (
+    id: string,
+    ownerId: string | null,
+): Promise<void> => {
     const database = await getDatabase();
     const task = await database.getFirstAsync<{ owner_id: string | null }>(
         'SELECT owner_id FROM tasks WHERE id = ?',
         id,
     );
-    if (!task || !task.owner_id) {
+    if (!task) {
+        throw new Error(`Could not find task ${id}.`);
+    }
+    if (ownerId === null) {
+        if (task.owner_id !== null) {
+            throw new Error(`Could not delete task ${id}.`);
+        }
         await database.runAsync('DELETE FROM tasks WHERE id = ?', id);
         return;
+    }
+    if (task.owner_id !== null && task.owner_id !== ownerId) {
+        throw new Error(`Could not delete task ${id}.`);
     }
 
     const updatedAt = new Date().toISOString();
     await database.runAsync(
         `UPDATE tasks SET is_deleted = 1, sync_status = 'deleted', updated_at = ?
-        WHERE id = ?`,
+        WHERE id = ? AND (owner_id = ? OR owner_id IS NULL)`,
         updatedAt,
         id,
+        ownerId,
     );
 };
 

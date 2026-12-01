@@ -10,10 +10,11 @@ import VerifyResetCodeScreen from '../../auth/screens/VerifyResetCodeScreen';
 import ResetPasswordScreen from '../../auth/screens/ResetPasswordScreen';
 import TaskDetailsScreen from '../screens/TaskDetailsScreen';
 import ReportAiContentScreen from '../../profile/screens/ReportAiContentScreen';
+import type { Task } from '../home.types';
 
 export type HomeStackParamList = {
     Home: undefined;
-    TaskDetails: { taskId: string };
+    TaskDetails: { taskId: string; initialTask?: Task };
     Settings: undefined;
     Login: undefined;
     SignUp: undefined;

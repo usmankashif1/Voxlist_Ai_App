@@ -40,6 +40,8 @@ export type RootStackParamList = {
     Main: NavigatorScreenParams<MainStackParamList>;
 };
 
+
+
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 const RootNavigator = () => {
@@ -48,8 +50,9 @@ const RootNavigator = () => {
     const navigationRef = useNavigationContainerRef<RootStackParamList>();
     const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean | null>(null);
     const [onboardingStorageError, setOnboardingStorageError] = useState(false);
+    const [notificationStartupResolved, setNotificationStartupResolved] = useState(false);
+    const [notificationStartupTaskId, setNotificationStartupTaskId] = useState<string | null>(null);
     const pendingNotificationTaskId = useRef<string | null>(null);
-    const lastNotificationResponse = Notifications.useLastNotificationResponse();
 
     const loadOnboardingState = useCallback(async () => {
         setOnboardingStorageError(false);
@@ -70,9 +73,35 @@ const RootNavigator = () => {
         }
     }, []);
 
+
+
     useEffect(() => {
         void loadOnboardingState();
     }, [loadOnboardingState]);
+
+    useEffect(() => {
+        void Notifications.getLastNotificationResponseAsync()
+            .then(response => {
+                if (!response) return;
+                const taskId = response.notification.request.content.data?.taskId;
+                if (
+                    response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER
+                    && typeof taskId === 'string'
+                    && taskId.length > 0
+                ) {
+                    setNotificationStartupTaskId(taskId);
+                }
+                void Notifications.clearLastNotificationResponseAsync().catch(error => {
+                    console.error('Could not clear the handled notification response.', error);
+                });
+            })
+            .catch(error => {
+                console.error('Could not read the initial notification response.', error);
+            })
+            .finally(() => {
+                setNotificationStartupResolved(true);
+            });
+    }, []);
 
     const navigateToTask = useCallback((taskId: string) => {
         if (hasCompletedOnboarding !== true || !navigationRef.isReady()) {
@@ -81,40 +110,60 @@ const RootNavigator = () => {
         }
 
         pendingNotificationTaskId.current = null;
-        navigationRef.navigate('Main', {
-            screen: 'HomeFlow',
-            params: {
-                screen: 'TaskDetails',
-                params: { taskId },
-            },
+        navigationRef.reset({
+            index: 0,
+            routes: [{
+                name: 'Main',
+                params: {
+                    screen: 'HomeFlow',
+                    params: {
+                        state: {
+                            index: 1,
+                            routes: [
+                                { name: 'Home' },
+                                { name: 'TaskDetails', params: { taskId } },
+                            ],
+                        },
+                    },
+                },
+            }],
         });
     }, [hasCompletedOnboarding, navigationRef]);
 
 
 
+    
+
     useEffect(() => {
-        if (!lastNotificationResponse) return;
+        const subscription = Notifications.addNotificationResponseReceivedListener(response => {
+            const { actionIdentifier, notification } = response;
+            const taskId = notification.request.content.data?.taskId;
+            if (
+                actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER
+                && typeof taskId === 'string'
+                && taskId.length > 0
+            ) {
+                navigateToTask(taskId);
+            }
 
-        const { actionIdentifier, notification } = lastNotificationResponse;
-        const taskId = notification.request.content.data?.taskId;
-        if (
-            actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER
-            && typeof taskId === 'string'
-            && taskId.length > 0
-        ) {
-            navigateToTask(taskId);
-        }
-
-        void Notifications.clearLastNotificationResponseAsync().catch(error => {
-            console.error('Could not clear the handled notification response.', error);
+            void Notifications.clearLastNotificationResponseAsync().catch(error => {
+                console.error('Could not clear the handled notification response.', error);
+            });
         });
-    }, [lastNotificationResponse, navigateToTask]);
+
+        return () => subscription.remove();
+    }, [navigateToTask]);
 
     const handleNavigationReady = useCallback(() => {
+        if (notificationStartupTaskId) {
+            void SplashScreen.hideAsync().catch(error => {
+                console.error('Could not hide the splash screen for task notification navigation.', error);
+            });
+        }
         if (hasCompletedOnboarding !== true) return;
         const taskId = pendingNotificationTaskId.current;
         if (taskId) navigateToTask(taskId);
-    }, [hasCompletedOnboarding, navigateToTask]);
+    }, [hasCompletedOnboarding, navigateToTask, notificationStartupTaskId]);
 
     useEffect(() => {
         if (hasCompletedOnboarding !== true) return;
@@ -211,7 +260,7 @@ const RootNavigator = () => {
 
 
 
-    if (hasCompletedOnboarding === null) {
+    if (hasCompletedOnboarding === null || !notificationStartupResolved) {
         return (
             <View style={styles.startupState}>
                 {onboardingStorageError ? (
@@ -234,7 +283,7 @@ const RootNavigator = () => {
     return (
         <NavigationContainer ref={navigationRef} onReady={handleNavigationReady}>
             <Stack.Navigator
-                initialRouteName={hasCompletedOnboarding ? 'Main' : 'Onboarding'}
+                initialRouteName={notificationStartupTaskId || hasCompletedOnboarding ? 'Main' : 'Onboarding'}
                 screenOptions={{
                     headerShown: false,
                     animation: Platform.OS === 'ios' ? 'simple_push' : 'ios_from_right',
@@ -255,7 +304,27 @@ const RootNavigator = () => {
                         />
                     )}
                 </Stack.Screen>
-                <Stack.Screen name="Main" component={StackNavigator} />
+                <Stack.Screen
+                    name="Main"
+                    component={StackNavigator}
+                    initialParams={notificationStartupTaskId
+                        ? {
+                            screen: 'HomeFlow',
+                            params: {
+                                state: {
+                                    index: 1,
+                                    routes: [
+                                        { name: 'Home' },
+                                        {
+                                            name: 'TaskDetails',
+                                            params: { taskId: notificationStartupTaskId },
+                                        },
+                                    ],
+                                },
+                            },
+                        }
+                        : undefined}
+                />
             </Stack.Navigator>
         </NavigationContainer>
     );

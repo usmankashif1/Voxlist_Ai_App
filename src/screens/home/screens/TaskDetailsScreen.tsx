@@ -21,7 +21,7 @@ import type { HomeStackParamList } from '../navigation/HomeNavigator';
 type Props = NativeStackScreenProps<HomeStackParamList, 'TaskDetails'>;
 
 const TaskDetailsScreen = ({ navigation, route }: Props) => {
-    const { taskId } = route.params;
+    const { taskId, initialTask } = route.params;
     const {
         items,
         loading,
@@ -31,7 +31,7 @@ const TaskDetailsScreen = ({ navigation, route }: Props) => {
         toggleSubtaskCompletion,
         deleteTask,
     } =
-        useTasks();
+        useTasks(taskId, initialTask);
     const [editing, setEditing] = useState(false);
     const [saving, setSaving] = useState(false);
     const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
