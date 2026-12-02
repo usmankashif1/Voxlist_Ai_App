@@ -109,8 +109,15 @@ const TaskEditorModal = ({
         }
     };
 
+    const getPickerValue = (mode: PickerMode): Date => {
+        const time = mode === 'time' && !task && !dueTime
+            ? formatTimeValue(new Date())
+            : dueTime;
+        return parseLocalDate(dueDate, time);
+    };
+
     const openPicker = (mode: PickerMode) => {
-        const value = parseLocalDate(dueDate, dueTime);
+        const value = getPickerValue(mode);
         if (Platform.OS === 'android') {
             DateTimePickerAndroid.open({
                 value,
@@ -305,7 +312,7 @@ const TaskEditorModal = ({
                             {Platform.OS === 'ios' && activePicker ? (
                                 <View style={styles.inlinePicker}>
                                     <DateTimePicker
-                                        value={parseLocalDate(dueDate, dueTime)}
+                                        value={getPickerValue(activePicker)}
                                         mode={activePicker}
                                         display="spinner"
                                         locale={activePicker === 'time' ? 'en_US' : undefined}

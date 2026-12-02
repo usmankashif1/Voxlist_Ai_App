@@ -9,8 +9,12 @@ import {
     toCloudTask,
     type CloudTask,
 } from './taskStorage';
+import type { Task } from '../../screens/home/home.types';
 
-type TaskChangeEvent = { type: 'refresh' } | { type: 'deleted'; taskId: string };
+type TaskChangeEvent =
+    | { type: 'refresh' }
+    | { type: 'deleted'; taskId: string }
+    | { type: 'updated'; task: Task };
 type TaskChangeListener = (event: TaskChangeEvent) => void;
 
 const listeners = new Set<TaskChangeListener>();
