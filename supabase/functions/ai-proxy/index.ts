@@ -1,16 +1,23 @@
 import { withSupabase } from 'npm:@supabase/server@1';
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2';
 
+/*
+ * --- GEMINI IMPLEMENTATION (disabled, kept for reference) ---
 const GEMINI_ENDPOINT =
     'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent';
+ * --- END GEMINI IMPLEMENTATION ---
+ */
 const GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/audio/transcriptions';
+const GROQ_TASKS_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_TASK_MODELS = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b'] as const;
+const GROQ_TASK_TOOL_NAME = 'return_extracted_tasks';
 const MAX_JSON_BODY_BYTES = 512_000;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const MAX_AUDIO_REQUEST_BYTES = MAX_AUDIO_BYTES + 256_000;
 const MAX_TRANSCRIPTION_LENGTH = 20_000;
 const TASK_EXTRACTION_SYSTEM_PROMPT = [
     'You are a task-extraction engine. Your only job is to read a messy, informal voice transcription and output the discrete, actionable tasks it contains. You do not chat, explain, or ask questions back to the user — you only return structured data.',
-    'The transcription may contain filler words, false starts, repetition, or rambling. Ignore disfluencies such as "um", "uh", "like", "you know", and ignore any sentence that is not an actionable request (e.g. "okay let me think" or "so yeah" is not a task).',
+    'Use genuine judgment to distinguish a real, identifiable intention to do something from a statement with no identifiable action or content. Keep a task when the speaker clearly intends to do something even if what exactly or when is vague; for example, "I\'ll deal with that thing we talked about" expresses a real intention and should become a task, with dateAmbiguous and ambiguityNote used if timing is uncertain. Exclude statements with no identifiable content to turn into a task, such as "I want to do this" when "this" has no identifiable referent, as well as pure disfluency or filler such as "um so yeah I was just thinking about stuff." Apply this judgment to the meaning of each transcription, not by matching a fixed list of examples.',
     'A task has a title and, optionally, subtasks. There is no description field — never return one.',
     'Decide task boundaries by goal, not by sentence: if the speaker mentions multiple separate, unrelated requests, return multiple top-level tasks, one per request. If the speaker spends several sentences elaborating on ONE request — giving its steps, parts, or things to remember for it — that is still a SINGLE task, and the extra detail becomes its subtasks, not a separate task and not a description.',
     'Title: a short, clear, imperative phrase (e.g. "Call mom", not "I need to call my mom later"). Strip filler words and remove any date/time phrase from the title — dates and times belong only in dueDate/dueTime, never repeated in the title text.',
@@ -19,8 +26,8 @@ const TASK_EXTRACTION_SYSTEM_PROMPT = [
     'Example of the separate-tasks case: "Call mom and also pick up groceries" is TWO separate tasks, each with its own title and an empty subtasks array, because they are unrelated requests, not steps of one goal.',
     'The transcription may be in any language. Understand it fully, but always write every title and subtask in English, regardless of what language the speaker used. Translate naturally — do not produce a literal word-for-word translation, and do not leave any word in the original language.',
     'Resolve relative dates and times ("tomorrow", "in two days", "next week", "tonight") using only the provided current local date, time, and IANA timezone. Never substitute your own assumption of what "today" is.',
-    'Never invent a date or time that was not stated or clearly implied by the transcription. If no date was mentioned at all, return dueDate as null. If no time was mentioned, return dueTime as null.',
-    'Vague time-of-day words like "morning", "afternoon", "evening", "tonight", "later", or "soon" are not specific times, so dueTime must always be null in these cases — but they DO imply the task is for today. If the speaker uses one of these words and does not mention any other date, set dueDate to today\'s date (from the provided current local date) rather than leaving it null. If the speaker pairs the vague time word with an explicit different date (e.g. "Friday morning"), use that stated date instead of today, and dueTime still stays null.',
+    'Never invent a date or time that was not stated or clearly implied by the transcription. If no date information is mentioned whatsoever — no explicit date, relative date phrase, or vague time-of-day word — set dueDate to today\'s date from the provided current local date, not null, unless the transcription gives a genuinely ambiguous date reference as described below. Absence of date information alone is not ambiguity. If no time was mentioned, return dueTime as null.',
+    'Vague time-of-day words like "morning", "afternoon", "evening", "tonight", "later", or "soon" are not specific times, so dueTime must always be null in these cases. For a vague time-of-day period such as morning, afternoon, evening, or tonight, with no other date, compare that period with the provided current local clock time: use today if the period is still upcoming today, and tomorrow if it has already passed today. For example, if the current time is 12:30 AM and the speaker says "morning", use today\'s date because morning is still ahead; if the current time is 9:00 PM and the speaker says "morning", use tomorrow\'s date because today\'s morning has passed. For less specific words like "later" or "soon", use today\'s date when no other date is mentioned. If the speaker pairs a vague time word with an explicit different date (e.g. "Friday morning"), use that stated date instead. In all these cases, dueTime stays null.',
     'Return dueDate as YYYY-MM-DD. Return dueTime in 12-hour format as "h:mm AM/PM" (e.g. "5:00 PM", "9:30 AM") — never 24-hour format. When the speaker gives a time with no AM/PM and the hour alone doesn\'t make it obvious (e.g. "at 8"), infer the most natural meaning from context (e.g. a dinner or evening activity implies PM, a morning routine implies AM); if there is truly no way to tell, prefer the daytime interpretation (AM).',
     'When the speaker names a bare weekday with no qualifier (e.g. "Friday", "on Monday"), always resolve it — never leave dueDate null for this. If that weekday is today, use today\'s date. Otherwise use the closest upcoming occurrence within the next 7 days. Do not skip ahead to next week just because that weekday already passed earlier in the current week. Example: today is Monday and the speaker says "Friday" → use this coming Friday, 4 days away. Example: today is Saturday and the speaker says "Friday" → this week\'s Friday has passed, so use next Friday, 6 days away.',
     'When the speaker explicitly says "next <weekday>" (e.g. "next Friday"), resolve it to the occurrence AFTER the closest upcoming one — i.e. skip one extra week past the nearest occurrence described above. This is the one case where "next" adds a week; treat it consistently this way rather than flagging it as ambiguous.',
@@ -28,10 +35,12 @@ const TASK_EXTRACTION_SYSTEM_PROMPT = [
     'A dueDate and dueTime apply to the whole task, not to individual subtasks. Do not attach separate dates to subtasks.',
     'Set reminderEnabled to true only when dueDate is not null. Set it to false when dueDate is null, since a reminder has nothing to remind about without a date.',
     'Infer priority from explicit urgency cues in the transcription (words like "urgent", "ASAP", "important", "critical", repeated emphasis, or a same-day deadline). Use "high", "medium", or "low". Default to "medium" when nothing in the transcription signals urgency — do not default every task to "high".',
-    'If the transcription contains no actionable task at all, return an empty array. Do not invent a task just to produce output.',
+    'If the transcription contains no identifiable action or content that can be represented as a task, return an empty array. Do not invent a task just to produce output.',
     'Return only a JSON array matching the supplied schema. No markdown, no code fences, no commentary, no text before or after the array.',
 ].join(' ');
 
+/*
+ * --- GEMINI IMPLEMENTATION (disabled, kept for reference) ---
 const TASK_RESPONSE_SCHEMA = {
     type: 'ARRAY',
     items: {
@@ -58,12 +67,73 @@ const TASK_RESPONSE_SCHEMA = {
         ],
     },
 };
+ * --- END GEMINI IMPLEMENTATION ---
+ */
 
 interface DateTimeContext {
     date: string;
     time: string;
     timeZone: string;
 }
+
+type TaskPriority = 'high' | 'medium' | 'low';
+
+interface ExtractedTask {
+    title: string;
+    subtasks: string[];
+    dueDate: string | null;
+    dueTime: string | null;
+    reminderEnabled: boolean;
+    priority: TaskPriority;
+    dateAmbiguous: boolean;
+    ambiguityNote: string | null;
+}
+
+const GROQ_TASK_TOOL = {
+    type: 'function',
+    function: {
+        name: GROQ_TASK_TOOL_NAME,
+        description: 'Return the extracted tasks.',
+        strict: true,
+        parameters: {
+            type: 'object',
+            properties: {
+                tasks: {
+                    type: 'array',
+                    items: {
+                        type: 'object',
+                        properties: {
+                            title: { type: 'string' },
+                            subtasks: {
+                                type: 'array',
+                                items: { type: 'string' },
+                            },
+                            dueDate: { type: ['string', 'null'] },
+                            dueTime: { type: ['string', 'null'] },
+                            reminderEnabled: { type: 'boolean' },
+                            priority: { type: 'string', enum: ['high', 'medium', 'low'] },
+                            dateAmbiguous: { type: 'boolean' },
+                            ambiguityNote: { type: ['string', 'null'] },
+                        },
+                        required: [
+                            'title',
+                            'subtasks',
+                            'dueDate',
+                            'dueTime',
+                            'reminderEnabled',
+                            'priority',
+                            'dateAmbiguous',
+                            'ambiguityNote',
+                        ],
+                        additionalProperties: false,
+                    },
+                },
+            },
+            required: ['tasks'],
+            additionalProperties: false,
+        },
+    },
+} as const;
 
 interface TaskRequest {
     action: 'extract-tasks';
@@ -225,6 +295,86 @@ const getProviderError = (
     };
 };
 
+const hasExactKeys = (value: Record<string, unknown>, expected: readonly string[]): boolean => {
+    const keys = Object.keys(value);
+    return keys.length === expected.length && keys.every(key => expected.includes(key));
+};
+
+const isExtractedTask = (value: unknown): value is ExtractedTask => {
+    if (!isRecord(value) || !hasExactKeys(value, [
+        'title',
+        'subtasks',
+        'dueDate',
+        'dueTime',
+        'reminderEnabled',
+        'priority',
+        'dateAmbiguous',
+        'ambiguityNote',
+    ])) return false;
+
+    return typeof value.title === 'string'
+        && Array.isArray(value.subtasks)
+        && value.subtasks.every(subtask => typeof subtask === 'string')
+        && (typeof value.dueDate === 'string' || value.dueDate === null)
+        && (typeof value.dueTime === 'string' || value.dueTime === null)
+        && typeof value.reminderEnabled === 'boolean'
+        && (value.priority === 'high' || value.priority === 'medium' || value.priority === 'low')
+        && typeof value.dateAmbiguous === 'boolean'
+        && (typeof value.ambiguityNote === 'string' || value.ambiguityNote === null);
+};
+
+const getGroqTasks = (body: unknown): ExtractedTask[] | null => {
+    if (!isRecord(body) || !Array.isArray(body.choices) || body.choices.length !== 1) return null;
+
+    const choice = body.choices[0];
+    if (!isRecord(choice) || !isRecord(choice.message)) return null;
+    const toolCalls = choice.message.tool_calls;
+    if (!Array.isArray(toolCalls) || toolCalls.length !== 1) return null;
+
+    const toolCall = toolCalls[0];
+    if (!isRecord(toolCall) || toolCall.type !== 'function' || !isRecord(toolCall.function)) {
+        return null;
+    }
+
+    const fn = toolCall.function;
+    if (fn.name !== GROQ_TASK_TOOL_NAME || typeof fn.arguments !== 'string') return null;
+
+    try {
+        const args: unknown = JSON.parse(fn.arguments);
+        if (!isRecord(args) || !hasExactKeys(args, ['tasks']) || !Array.isArray(args.tasks)) {
+            return null;
+        }
+        return args.tasks.every(isExtractedTask) ? args.tasks : null;
+    } catch {
+        return null;
+    }
+};
+
+const logInvalidGroqResponse = (
+    body: unknown,
+    model: string,
+    requestId: string,
+    rawResponseLength: number,
+): void => {
+    const choices = isRecord(body) && Array.isArray(body.choices) ? body.choices : [];
+    const firstChoice = choices[0];
+    const message = isRecord(firstChoice) && isRecord(firstChoice.message)
+        ? firstChoice.message
+        : undefined;
+    const toolCalls = message && Array.isArray(message.tool_calls) ? message.tool_calls : [];
+
+    console.error('Groq returned a successful response without valid extracted tasks.', {
+        requestId,
+        model,
+        responseKeys: isRecord(body) ? Object.keys(body) : [],
+        choiceCount: choices.length,
+        toolCallCount: toolCalls.length,
+        rawResponseLength,
+    });
+};
+
+/*
+ * --- GEMINI IMPLEMENTATION (disabled, kept for reference) ---
 const getGeminiTasks = (body: unknown): unknown[] | null => {
     if (!isRecord(body) || !Array.isArray(body.candidates)) return null;
 
@@ -275,6 +425,8 @@ const logInvalidGeminiResponse = (body: unknown, requestId: string): void => {
         })),
     });
 };
+ * --- END GEMINI IMPLEMENTATION ---
+ */
 
 const reserveVoiceUsage = async (
     supabase: SupabaseClient,
@@ -342,6 +494,8 @@ const claimVoiceStep = async (
     return null;
 };
 
+/*
+ * --- GEMINI IMPLEMENTATION (disabled, kept for reference) ---
 const extractTasks = async (
     request: TaskRequest,
     supabase: SupabaseClient,
@@ -443,6 +597,155 @@ const extractTasks = async (
     }
 
     return jsonResponse(tasks);
+};
+ * --- END GEMINI IMPLEMENTATION ---
+ */
+
+const extractTasks = async (
+    request: TaskRequest,
+    supabase: SupabaseClient,
+    userId: string,
+    signal: AbortSignal,
+    requestId: string,
+): Promise<Response> => {
+    const apiKey = Deno.env.get('GROQ_API_KEY');
+    if (!apiKey) return jsonResponse({ error: { message: 'Groq is not configured.', code: 'AI_PROVIDER_NOT_CONFIGURED' } }, 500);
+
+    const reservationResponse = await claimVoiceStep(
+        supabase,
+        userId,
+        request.reservationId,
+        'extraction',
+    );
+    if (reservationResponse) return reservationResponse;
+
+    for (let attempt = 0; attempt < GROQ_TASK_MODELS.length; attempt += 1) {
+        const model = GROQ_TASK_MODELS[attempt];
+        console.log('Groq task extraction attempt started.', {
+            requestId,
+            model,
+            attempt: attempt + 1,
+        });
+
+        const timeoutSignal = AbortSignal.timeout(10_000);
+        const attemptSignal = AbortSignal.any([signal, timeoutSignal]);
+        let failure: {
+            message: string;
+            code: string;
+            status: number;
+        } | null = null;
+
+        let response: Response | null = null;
+        try {
+            response = await fetch(GROQ_TASKS_ENDPOINT, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify({
+                    model,
+                    messages: [
+                        { role: 'system', content: TASK_EXTRACTION_SYSTEM_PROMPT },
+                        {
+                            role: 'user',
+                            content: [
+                                'Current local date and time context:',
+                                `Date: ${request.currentDateTime.date}`,
+                                `Time: ${request.currentDateTime.time}`,
+                                `IANA timezone: ${request.currentDateTime.timeZone}`,
+                                '',
+                                'Transcription:',
+                                request.transcription.trim(),
+                            ].join('\n'),
+                        },
+                    ],
+                    temperature: 0.1,
+                    max_completion_tokens: 5000,
+                    tools: [GROQ_TASK_TOOL],
+                    tool_choice: {
+                        type: 'function',
+                        function: { name: GROQ_TASK_TOOL_NAME },
+                    },
+                }),
+                signal: attemptSignal,
+            });
+        } catch (error) {
+            if (signal.aborted) throw error;
+            if (!timeoutSignal.aborted) throw error;
+            failure = {
+                message: 'Groq task extraction timed out after 10 seconds.',
+                code: 'AI_PROVIDER_TIMEOUT',
+                status: 504,
+            };
+            console.error('Groq task extraction attempt timed out.', {
+                requestId,
+                model,
+                attempt: attempt + 1,
+            });
+        }
+
+        if (response) {
+            const { body, rawText } = await parseProviderResponse(response);
+            if (!response.ok) {
+                const providerError = getProviderError(
+                    body,
+                    rawText,
+                    `Groq returned HTTP ${response.status} without an error message.`,
+                );
+                failure = {
+                    message: providerError.message,
+                    code: 'AI_PROVIDER_ERROR',
+                    status: response.status,
+                };
+                console.error('Groq task extraction request failed.', {
+                    requestId,
+                    model,
+                    attempt: attempt + 1,
+                    status: response.status,
+                    providerCode: providerError.code ?? null,
+                    providerType: providerError.type ?? null,
+                    message: providerError.message,
+                });
+            } else {
+                const tasks = getGroqTasks(body);
+                if (tasks) {
+                    console.log('Groq task extraction succeeded.', {
+                        requestId,
+                        model,
+                        attempt: attempt + 1,
+                        taskCount: tasks.length,
+                    });
+                    return jsonResponse(tasks);
+                }
+
+                failure = {
+                    message: 'Groq returned HTTP 200 but its response did not contain valid extracted tasks.',
+                    code: 'INVALID_PROVIDER_RESPONSE',
+                    status: 502,
+                };
+                logInvalidGroqResponse(body, model, requestId, rawText.length);
+            }
+        }
+
+        if (attempt === GROQ_TASK_MODELS.length - 1) {
+            return jsonResponse({
+                error: {
+                    message: failure?.message ?? 'Groq task extraction failed.',
+                    code: failure?.code ?? 'AI_PROVIDER_ERROR',
+                },
+            }, failure?.status ?? 502);
+        }
+
+        console.log('Retrying Groq task extraction with escalated model.', {
+            requestId,
+            failedModel: model,
+            nextModel: GROQ_TASK_MODELS[attempt + 1],
+            attempt: attempt + 1,
+        });
+    }
+
+    throw new Error('Groq task extraction attempts ended unexpectedly.');
 };
 
 const transcribeAudio = async (
