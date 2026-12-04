@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
+    AppState,
     Alert,
     LayoutAnimation,
     KeyboardAvoidingView,
@@ -22,7 +23,9 @@ import TaskCategoryTabs from '../components/TaskCategoryTabs';
 import TaskEditorModal from '../components/TaskEditorModal';
 import MoveOverdueTasksModal from '../components/MoveOverdueTasksModal';
 import ConfirmationModal from '../components/ConfirmationModal';
-import VoiceTaskReviewModal from '../components/VoiceTaskReviewModal';
+import VoiceTaskReviewModal, {
+    type VoiceTaskReviewHandle,
+} from '../components/VoiceTaskReviewModal';
 import InternetRequiredSheet from '../components/InternetRequiredSheet';
 import HomeTourOverlay, { type HomeTourTarget } from '../components/HomeTourOverlay';
 import ReminderHealthBanner from '../components/ReminderHealthBanner';
@@ -31,15 +34,29 @@ import type { ExtractedTask, Task, TaskCategory, TaskDateLabel, TaskSection } fr
 import useTasks from '../hooks/useTasks';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import FontAwesome5 from '@expo/vector-icons/FontAwesome5';
+import * as Crypto from 'expo-crypto';
 import AppButton from '../../../components/AppButton';
 import AppText from '../../../components/AppText';
 import { ensureVoiceSession } from '../../../store/authThunks';
-import { useAppDispatch } from '../../../store/hooks';
+import { useAppDispatch, useAppSelector } from '../../../store/hooks';
 import {
     getVoiceUsageLimitNotice,
+    isVoiceUsageLimitReason,
     reserveVoiceRequest,
     type VoiceUsageDecision,
 } from '../../../core/api/voiceUsageService';
+import type { VoiceQuotaSnapshot } from '../../../core/api/voiceQuotaService';
+import {
+    decrementVoiceQuotaOptimistically,
+    selectVoiceQuota,
+    setServerVoiceQuota,
+} from '../../../store/slices/voiceQuotaSlice';
+import {
+    fetchVoiceQuotaForTap,
+    markVoiceQuotaServerUpdated,
+    persistVoiceQuotaCache,
+} from '../../../store/voiceQuotaThunks';
+import { selectAuth } from '../../../store/slices/authSlice';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import type { HomeStackParamList } from '../navigation/HomeNavigator';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -63,13 +80,34 @@ import {
 } from '../../../core/reminderHealth/reminderHealth';
 import {
     isNetworkError,
-    isInternetAvailable,
     isDeviceOffline,
     NETWORK_REQUEST_FAILED_MESSAGE,
 } from '../../../core/network/internetAccess';
+import type { VoiceWarmupTrigger } from '../../../components/VoiceInputButton';
 
 const sectionOrder: TaskDateLabel[] = ['Overdue', 'Today', 'Tomorrow', 'Upcoming', 'No Date'];
 const categories: TaskCategory[] = [...sectionOrder, 'Completed'];
+
+interface VoiceReservationAttempt {
+    requestId: string;
+    userId: string;
+    started: boolean;
+    decision: VoiceUsageDecision | null;
+    promise: Promise<VoiceUsageDecision> | null;
+}
+
+const createCachedQuotaDenial = (quota: VoiceQuotaSnapshot): VoiceUsageDecision => ({
+    allowed: false,
+    reason: 'daily_user',
+    reservationId: null,
+    dailyCount: quota.dailyCount,
+    dailyLimit: quota.dailyLimit,
+    minuteCount: 0,
+    minuteLimit: 5,
+    globalCount: 0,
+    globalLimit: 480,
+    resetAt: quota.resetAt,
+});
 
 if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental) {
     UIManager.setLayoutAnimationEnabledExperimental(true);
@@ -115,6 +153,9 @@ const getCategorySections = (
 const HomeScreen = () => {
     const navigation = useNavigation<NativeStackNavigationProp<HomeStackParamList>>();
     const dispatch = useAppDispatch();
+    const { profile, session } = useAppSelector(selectAuth);
+    const voiceQuotaUserId = session?.user.id ?? profile?.userId ?? null;
+    const voiceQuota = useAppSelector(state => selectVoiceQuota(state, voiceQuotaUserId));
     const insets = useSafeAreaInsets();
     const [isReminderHealthPromptQueued, setIsReminderHealthPromptQueued] = useState(false);
     const [isReminderHealthSheetOpen, setIsReminderHealthSheetOpen] = useState(false);
@@ -142,6 +183,82 @@ const HomeScreen = () => {
     const completionTransitionTimers = useRef(
         new Map<string, ReturnType<typeof setTimeout>>(),
     );
+    const voiceOverlayRef = useRef<VoiceTaskReviewHandle>(null);
+    const voicePreparationPromiseRef = useRef<Promise<boolean> | null>(null);
+    const preparedVoiceAttemptRef = useRef<VoiceReservationAttempt | null>(null);
+    const voiceReservationAttemptsRef = useRef(
+        new Map<string, VoiceReservationAttempt>(),
+    );
+    const homeFocusedRef = useRef(false);
+    const appStateRef = useRef(AppState.currentState);
+
+    const prepareVoiceRecorder = useCallback((trigger: VoiceWarmupTrigger) => {
+        if (Platform.OS !== 'android') return Promise.resolve(false);
+        const preparation = voiceOverlayRef.current?.prepareRecorderEarly(trigger)
+            ?? Promise.resolve(false);
+        voicePreparationPromiseRef.current = preparation;
+        const clearPreparation = () => {
+            if (voicePreparationPromiseRef.current === preparation) {
+                voicePreparationPromiseRef.current = null;
+            }
+        };
+        void preparation.then(clearPreparation, clearPreparation);
+        return preparation;
+    }, []);
+
+    const releaseVoiceRecorder = useCallback(async () => {
+        try {
+            await voiceOverlayRef.current?.releasePreparedRecorder();
+        } catch (error) {
+            console.error('[Voice] Could not release the prepared recorder.', error);
+        }
+    }, []);
+
+    const handleRecorderInvalidated = useCallback(() => {
+        if (
+            Platform.OS === 'android'
+            && homeFocusedRef.current
+            && appStateRef.current === 'active'
+        ) {
+            void prepareVoiceRecorder('recording ended');
+        }
+    }, [prepareVoiceRecorder]);
+
+    useFocusEffect(useCallback(() => {
+        homeFocusedRef.current = true;
+        let pendingFrame: number | null = null;
+        const scheduleWarmup = (trigger: VoiceWarmupTrigger) => {
+            if (pendingFrame !== null) cancelAnimationFrame(pendingFrame);
+            pendingFrame = requestAnimationFrame(() => {
+                pendingFrame = null;
+                if (
+                    homeFocusedRef.current
+                    && AppState.currentState === 'active'
+                ) {
+                    appStateRef.current = 'active';
+                    void prepareVoiceRecorder(trigger);
+                }
+            });
+        };
+
+        scheduleWarmup('focus');
+        const subscription = AppState.addEventListener('change', nextState => {
+            appStateRef.current = nextState;
+            if (nextState === 'active') {
+                scheduleWarmup('app active');
+            } else if (nextState === 'background') {
+                void releaseVoiceRecorder();
+            }
+        });
+
+        return () => {
+            homeFocusedRef.current = false;
+            subscription.remove();
+            if (pendingFrame !== null) cancelAnimationFrame(pendingFrame);
+            pendingFrame = null;
+            void releaseVoiceRecorder();
+        };
+    }, [prepareVoiceRecorder, releaseVoiceRecorder]));
 
 
     const refreshReminderHealth = useCallback(async () => {
@@ -231,7 +348,6 @@ const HomeScreen = () => {
     const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
     const [isVoiceOverlayTransitioning, setIsVoiceOverlayTransitioning] = useState(false);
     const [isInternetRequiredOpen, setIsInternetRequiredOpen] = useState(false);
-    const [voiceReservationId, setVoiceReservationId] = useState<string | null>(null);
     const [voiceQuotaNotice, setVoiceQuotaNotice] = useState<{
         title: string;
         message: string;
@@ -282,12 +398,17 @@ const HomeScreen = () => {
         }
 
         const startedAt = voiceTimingStartRef.current;
-        if (startedAt === null) return;
+        if (startedAt === null) {
+            if (label.startsWith('warmup ')) {
+                console.log(`[VOICE_TIMING] ${label} at=${now}`);
+            }
+            return;
+        }
 
         const elapsedMs = now - startedAt;
         console.log(`[VOICE_TIMING] ${label} +${elapsedMs}ms`);
-        if (label === 'recording started') {
-            console.log(`[VOICE_TIMING] tap-to-record total=${elapsedMs}ms`);
+        if (label === 'audioRecorder.record() returned') {
+            console.log(`[VOICE_TIMING] tap-to-record() total=${elapsedMs}ms`);
             voiceTimingStartRef.current = null;
         }
     }, []);
@@ -551,69 +672,194 @@ const HomeScreen = () => {
         setIsInternetRequiredOpen(true);
     }, []);
 
-    const ensureVoiceInternet = useCallback(async (
-        timingLabel = 'Voice internet check',
-    ): Promise<boolean> => {
-        logVoiceTiming(`${timingLabel} started`);
-        const available = await isInternetAvailable();
-        logVoiceTiming(`${timingLabel} completed (available=${available})`);
-        if (!available) {
-            logVoiceTiming(`${timingLabel} device-offline check started`);
-            const deviceOffline = await isDeviceOffline();
-            logVoiceTiming(`${timingLabel} device-offline check completed (offline=${deviceOffline})`);
-            if (deviceOffline) {
+    const showVoiceNetworkError = useCallback(async (error: unknown) => {
+        if (isNetworkError(error)) {
+            if (await isDeviceOffline()) {
                 showInternetRequiredSheet();
             } else {
                 Alert.alert('Connection issue', NETWORK_REQUEST_FAILED_MESSAGE);
             }
+            return;
         }
-        return available;
-    }, [logVoiceTiming, showInternetRequiredSheet]);
+        Alert.alert('Could not start voice input', getErrorMessage(error));
+    }, [showInternetRequiredSheet]);
 
-    const reserveVoiceUse = useCallback(async (): Promise<VoiceUsageDecision | null> => {
-        if (!await ensureVoiceInternet('Reservation connectivity check')) return null;
-        return reserveVoiceRequest(logVoiceTiming);
-    }, [ensureVoiceInternet, logVoiceTiming]);
+    const createVoiceAttempt = useCallback(async (): Promise<VoiceReservationAttempt | null> => {
+        let userId = voiceQuotaUserId;
+        let quota = voiceQuota?.userId === userId ? voiceQuota : null;
+        let quotaSource = quota ? 'redux' : 'server-fetch';
+
+        try {
+            if (!userId) {
+                logVoiceTiming('quota session bootstrap started');
+                const userSession = await dispatch(ensureVoiceSession());
+                userId = userSession.user.id;
+                logVoiceTiming('quota session bootstrap completed');
+            }
+
+            if (quota && Date.parse(quota.resetAt) <= Date.now()) quota = null;
+            if (!quota) {
+                quotaSource = 'server-fetch';
+                logVoiceTiming('quota cache miss; blocking quota fetch started');
+                quota = await dispatch(fetchVoiceQuotaForTap(userId));
+                logVoiceTiming('quota cache miss; blocking quota fetch completed');
+            } else if (quota.remaining === 0) {
+                quotaSource = 'server-refresh';
+                logVoiceTiming('zero-quota refresh started (timeout=1500ms)');
+                try {
+                    quota = await dispatch(fetchVoiceQuotaForTap(userId, 1500));
+                    logVoiceTiming('zero-quota refresh completed');
+                } catch (error) {
+                    logVoiceTiming('zero-quota refresh failed; trusting cached zero');
+                    const cachedQuota = voiceQuota?.userId === userId ? voiceQuota : null;
+                    if (!cachedQuota || Date.parse(cachedQuota.resetAt) <= Date.now()) {
+                        throw error;
+                    }
+                    setVoiceQuotaNotice(getVoiceUsageLimitNotice(
+                        createCachedQuotaDenial(cachedQuota),
+                    ));
+                    return null;
+                }
+            }
+
+            if (quota.remaining <= 0) {
+                setVoiceQuotaNotice(getVoiceUsageLimitNotice(
+                    createCachedQuotaDenial(quota),
+                ));
+                return null;
+            }
+
+            const attempt: VoiceReservationAttempt = {
+                requestId: Crypto.randomUUID(),
+                userId,
+                started: false,
+                decision: null,
+                promise: null,
+            };
+            voiceReservationAttemptsRef.current.set(attempt.requestId, attempt);
+            logVoiceTiming(
+                `quota accepted source=${quotaSource} (remaining=${quota.remaining})`,
+            );
+            return attempt;
+        } catch (error) {
+            console.error('[Voice quota] Could not obtain a quota snapshot.', error);
+            await showVoiceNetworkError(error);
+            return null;
+        }
+    }, [
+        dispatch,
+        logVoiceTiming,
+        showVoiceNetworkError,
+        voiceQuota,
+        voiceQuotaUserId,
+    ]);
+
+    const prepareVoiceAttempt = useCallback(async (): Promise<string | null> => {
+        const preparedAttempt = preparedVoiceAttemptRef.current;
+        if (preparedAttempt && preparedAttempt.userId === voiceQuotaUserId) {
+            preparedVoiceAttemptRef.current = null;
+            return preparedAttempt.requestId;
+        }
+
+        const attempt = await createVoiceAttempt();
+        return attempt?.requestId ?? null;
+    }, [createVoiceAttempt, voiceQuotaUserId]);
+
+    const requestVoiceReservation = useCallback((
+        attempt: VoiceReservationAttempt,
+        retry = false,
+    ): Promise<VoiceUsageDecision> => {
+        if (attempt.decision) return Promise.resolve(attempt.decision);
+        if (attempt.promise && !retry) return attempt.promise;
+        if (!attempt.started) {
+            attempt.started = true;
+            dispatch(decrementVoiceQuotaOptimistically({
+                userId: attempt.userId,
+                at: Date.now(),
+            }));
+            void dispatch(persistVoiceQuotaCache(attempt.userId));
+        }
+
+        const startedAt = Date.now();
+        console.log('[VOICE_TIMING] background reservation started');
+        const promise = reserveVoiceRequest(
+            attempt.requestId,
+            logVoiceTiming,
+        ).then(decision => {
+            attempt.decision = decision;
+            markVoiceQuotaServerUpdated(attempt.userId);
+            const snapshot: VoiceQuotaSnapshot = {
+                userId: attempt.userId,
+                dailyCount: decision.dailyCount,
+                dailyLimit: decision.dailyLimit,
+                remaining: Math.max(decision.dailyLimit - decision.dailyCount, 0),
+                resetAt: decision.resetAt,
+                fetchedAt: Date.now(),
+            };
+            dispatch(setServerVoiceQuota(snapshot));
+            void dispatch(persistVoiceQuotaCache(attempt.userId));
+            console.log(
+                `[VOICE_TIMING] background reservation returned in ${Date.now() - startedAt}ms (allowed=${decision.allowed})`,
+            );
+            return decision;
+        }).catch(error => {
+            console.error('[Voice] Background reservation failed.', error);
+            console.log(
+                `[VOICE_TIMING] background reservation failed in ${Date.now() - startedAt}ms`,
+            );
+            throw error;
+        });
+        attempt.promise = promise;
+        return promise;
+    }, [dispatch, logVoiceTiming]);
+
+    const startVoiceReservation = useCallback((requestId: string) => {
+        const attempt = voiceReservationAttemptsRef.current.get(requestId);
+        if (!attempt) {
+            return Promise.reject(new Error('The voice recording attempt is unavailable.'));
+        }
+        return requestVoiceReservation(attempt);
+    }, [requestVoiceReservation]);
+
+    const ensureVoiceReservation = useCallback(async (requestId: string) => {
+        const attempt = voiceReservationAttemptsRef.current.get(requestId);
+        if (!attempt) throw new Error('The voice recording attempt is unavailable.');
+        if (attempt.decision) return attempt.decision;
+        if (!attempt.promise) return requestVoiceReservation(attempt);
+
+        try {
+            return await attempt.promise;
+        } catch {
+            console.log('[VOICE_TIMING] stop-triggered reservation retry started');
+            return requestVoiceReservation(attempt, true);
+        }
+    }, [requestVoiceReservation]);
+
     const handleConfirmVoiceTasks = async (tasks: ExtractedTask[]) => addTasks(tasks);
     const handleVoicePress = async () => {
         voiceTimingStartRef.current = Date.now();
         logVoiceTiming('home voice button tapped');
-        if (!await ensureVoiceInternet('Tap connectivity check')) return;
+        void prepareVoiceRecorder('tap');
         if (isPreparingVoiceRef.current) return;
 
         isPreparingVoiceRef.current = true;
         setIsPreparingVoice(true);
         try {
-            logVoiceTiming('ensureVoiceSession started');
-            await dispatch(ensureVoiceSession());
-            logVoiceTiming('ensureVoiceSession completed');
-            const decision = await reserveVoiceUse();
-            if (!decision) return;
-            if (!decision.allowed) {
-                setVoiceQuotaNotice(getVoiceUsageLimitNotice(decision));
+            logVoiceTiming('local quota check started');
+            const attempt = await createVoiceAttempt();
+            logVoiceTiming('local quota check completed');
+            if (!attempt) {
+                voiceTimingStartRef.current = null;
                 return;
             }
-            if (!decision.reservationId) {
-                throw new Error('The voice request reservation was missing.');
-            }
-            setVoiceReservationId(decision.reservationId);
+            preparedVoiceAttemptRef.current = attempt;
             setIsVoiceModalOpen(true);
             logVoiceTiming('voice modal open requested');
             if (voiceInputReadyRef.current) logVoiceTiming('VoiceInputButton ready');
         } catch (error) {
-            console.error('Could not prepare a reserved voice request.', error);
-            if (isNetworkError(error)) {
-                logVoiceTiming('reservation error device-offline check started');
-                const deviceOffline = await isDeviceOffline();
-                logVoiceTiming(`reservation error device-offline check completed (offline=${deviceOffline})`);
-                if (deviceOffline) {
-                    showInternetRequiredSheet();
-                } else {
-                    Alert.alert('Connection issue', NETWORK_REQUEST_FAILED_MESSAGE);
-                }
-            } else {
-                Alert.alert('Could not start voice input', getErrorMessage(error));
-            }
+            console.error('Could not prepare a local voice attempt.', error);
+            await showVoiceNetworkError(error);
+            voiceTimingStartRef.current = null;
         } finally {
             isPreparingVoiceRef.current = false;
             setIsPreparingVoice(false);
@@ -909,16 +1155,25 @@ const HomeScreen = () => {
             />
         </SafeAreaView>
         <VoiceTaskReviewModal
+            ref={voiceOverlayRef}
             visible={isVoiceModalOpen}
-            initialReservationId={voiceReservationId}
             onVoiceTiming={logVoiceTiming}
             onTransitioningChange={setIsVoiceOverlayTransitioning}
-            onReserveVoiceRequest={reserveVoiceUse}
+            onRecorderInvalidated={handleRecorderInvalidated}
+            onPrepareVoiceAttempt={prepareVoiceAttempt}
+            onStartVoiceReservation={startVoiceReservation}
+            onEnsureVoiceReservation={ensureVoiceReservation}
             onNetworkUnavailable={showInternetRequiredSheet}
             onQuotaReached={decision => {
-                setVoiceQuotaNotice(getVoiceUsageLimitNotice(decision));
+                if (isVoiceUsageLimitReason(decision.reason)) {
+                    setVoiceQuotaNotice(getVoiceUsageLimitNotice(decision));
+                }
             }}
-            onClose={() => setIsVoiceModalOpen(false)}
+            onClose={() => {
+                setIsVoiceModalOpen(false);
+                preparedVoiceAttemptRef.current = null;
+                voiceReservationAttemptsRef.current.clear();
+            }}
             onConfirm={handleConfirmVoiceTasks}
         />
         </View>

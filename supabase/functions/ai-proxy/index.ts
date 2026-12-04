@@ -142,7 +142,12 @@ interface TaskRequest {
     reservationId: string;
 }
 
-type VoiceUsageReason = 'daily_global' | 'daily_user' | 'per_minute';
+type VoiceUsageReason =
+    | 'daily_global'
+    | 'daily_user'
+    | 'per_minute'
+    | 'reservation_expired'
+    | 'authentication_required';
 type VoiceUsageStep = 'transcription' | 'extraction';
 
 interface VoiceUsageDecision {
@@ -155,6 +160,7 @@ interface VoiceUsageDecision {
     minuteLimit: number;
     globalCount: number;
     globalLimit: number;
+    resetAt: string;
 }
 
 const jsonResponse = (body: unknown, status = 200): Response => new Response(
@@ -183,7 +189,11 @@ const isUuid = (value: unknown): value is string =>
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
 const isVoiceUsageReason = (value: unknown): value is VoiceUsageReason =>
-    value === 'daily_global' || value === 'daily_user' || value === 'per_minute';
+    value === 'daily_global'
+    || value === 'daily_user'
+    || value === 'per_minute'
+    || value === 'reservation_expired'
+    || value === 'authentication_required';
 
 const isVoiceUsageDecision = (value: unknown): value is VoiceUsageDecision =>
     isRecord(value)
@@ -202,11 +212,15 @@ const isVoiceUsageDecision = (value: unknown): value is VoiceUsageDecision =>
     && Number.isInteger(value.globalCount)
     && typeof value.globalLimit === 'number'
     && Number.isInteger(value.globalLimit)
+    && typeof value.resetAt === 'string'
+    && !Number.isNaN(Date.parse(value.resetAt))
     && (value.allowed
         ? isUuid(value.reservationId) && value.reason === null
         : value.reservationId === null && isVoiceUsageReason(value.reason));
 
-const isVoiceReservationRequest = (value: unknown): boolean =>
+const isVoiceReservationRequest = (
+    value: unknown,
+): value is Record<string, unknown> =>
     isRecord(value) && value.action === 'reserve-voice-request';
 
 const readBodyWithinLimit = async (
@@ -431,12 +445,17 @@ const logInvalidGeminiResponse = (body: unknown, requestId: string): void => {
 const reserveVoiceUsage = async (
     supabase: SupabaseClient,
     userId: string,
-    isGuest: boolean,
+    clientRequestId: string | null,
 ): Promise<Response> => {
-    const { data, error } = await supabase.rpc('reserve_ai_voice_request', {
-        p_user_id: userId,
-        p_is_guest: isGuest,
-    });
+    const { data, error } = clientRequestId
+        ? await supabase.rpc('reserve_ai_voice_request', {
+            p_user_id: userId,
+            p_client_request_id: clientRequestId,
+        })
+        : await supabase.rpc('reserve_ai_voice_request', {
+            p_user_id: userId,
+            p_is_guest: false,
+        });
     if (error) {
         console.error('Voice usage reservation failed:', error);
         return jsonResponse({
@@ -899,8 +918,6 @@ export default {
                 }, 401));
             }
 
-            const isGuest = claims?.is_anonymous === true;
-
             if (contentType.includes('multipart/form-data')) {
                 return complete(await transcribeAudio(
                     request,
@@ -943,10 +960,19 @@ export default {
             }
 
             if (isVoiceReservationRequest(body)) {
+                const clientRequestId = body.clientRequestId;
+                if (clientRequestId !== undefined && !isUuid(clientRequestId)) {
+                    return complete(jsonResponse({
+                        error: {
+                            message: 'A valid client request ID is required.',
+                            code: 'INVALID_CLIENT_REQUEST_ID',
+                        },
+                    }, 400));
+                }
                 return complete(await reserveVoiceUsage(
                     context.supabaseAdmin,
                     userId,
-                    isGuest,
+                    typeof clientRequestId === 'string' ? clientRequestId : null,
                 ));
             }
 

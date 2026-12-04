@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, {
+    forwardRef,
+    useCallback,
+    useEffect,
+    useImperativeHandle,
+    useLayoutEffect,
+    useRef,
+    useState,
+} from 'react';
 import {
     AccessibilityInfo,
     Animated,
@@ -15,6 +23,7 @@ import { taskTheme } from '../../../core/theme/taskTheme';
 import {
     VoiceInputButton,
     type VoiceInputHandle,
+    type VoiceWarmupTrigger,
 } from '../../../components/VoiceInputButton';
 import { extractTasksFromText } from '../taskExtractionService';
 import type { ExtractedTask } from '../home.types';
@@ -22,6 +31,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { formatTime12Hour } from '../../../core/utils/dateTime';
 import { getErrorMessage } from '../../../core/utils/errorMessage';
 import type { VoiceUsageDecision } from '../../../core/api/voiceUsageService';
+import { isVoiceUsageLimitReason } from '../../../core/api/voiceUsageService';
 import AppButton from '../../../components/AppButton';
 import AppText from '../../../components/AppText';
 import {
@@ -33,31 +43,40 @@ import TaskEditorModal from './TaskEditorModal';
 
 interface VoiceTaskReviewModalProps {
     visible: boolean;
-    initialReservationId: string | null;
     onVoiceTiming: (label: string) => void;
     onTransitioningChange: (transitioning: boolean) => void;
-    onReserveVoiceRequest: () => Promise<VoiceUsageDecision | null>;
+    onRecorderInvalidated: () => void;
+    onPrepareVoiceAttempt: () => Promise<string | null>;
+    onStartVoiceReservation: (requestId: string) => Promise<VoiceUsageDecision>;
+    onEnsureVoiceReservation: (requestId: string) => Promise<VoiceUsageDecision>;
     onNetworkUnavailable: () => void;
     onQuotaReached: (decision: VoiceUsageDecision) => void;
     onClose: () => void;
     onConfirm: (tasks: ExtractedTask[]) => Promise<boolean>;
 }
 
+export interface VoiceTaskReviewHandle {
+    prepareRecorderEarly: (trigger: VoiceWarmupTrigger) => Promise<boolean>;
+    releasePreparedRecorder: () => Promise<void>;
+}
 
-const VoiceTaskReviewModal = ({
+const VoiceTaskReviewModal = forwardRef<VoiceTaskReviewHandle, VoiceTaskReviewModalProps>(({
     visible,
-    initialReservationId,
     onVoiceTiming,
     onTransitioningChange,
-    onReserveVoiceRequest,
+    onRecorderInvalidated,
+    onPrepareVoiceAttempt,
+    onStartVoiceReservation,
+    onEnsureVoiceReservation,
     onNetworkUnavailable,
     onQuotaReached,
     onClose,
     onConfirm,
-}: VoiceTaskReviewModalProps) => {
+}: VoiceTaskReviewModalProps, ref) => {
     const insets = useSafeAreaInsets();
     const { height: windowHeight } = useWindowDimensions();
-    const transitionProgress = useRef(new Animated.Value(0)).current;
+    const sheetTransition = useRef(new Animated.Value(0)).current;
+    const backdropOpacity = useRef(new Animated.Value(0)).current;
     const [isTransitioning, setIsTransitioning] = useState(false);
     const maxSheetHeight = Math.max(
         RH(320),
@@ -76,7 +95,6 @@ const VoiceTaskReviewModal = ({
     const [manualStartRequired, setManualStartRequired] = useState(false);
     const busy = isStarting || isRecording || isProcessing || isSaving;
     const voiceInput = useRef<VoiceInputHandle>(null);
-    const initialReservation = useRef(initialReservationId);
     const previousVisible = useRef(false);
     const isClosing = useRef(false);
     const overlayFocusTarget = useRef<React.ElementRef<typeof View>>(null);
@@ -84,8 +102,7 @@ const VoiceTaskReviewModal = ({
         () => Array.from({ length: 7 }, () => new Animated.Value(0.25)),
     );
 
-    const resetVoiceState = useCallback((reservationId: string | null) => {
-        initialReservation.current = reservationId;
+    const resetVoiceState = useCallback(() => {
         setTasks([]);
         setEditingTaskIndex(null);
         setIsRecording(false);
@@ -99,6 +116,16 @@ const VoiceTaskReviewModal = ({
         isClosing.current = false;
     }, []);
 
+    const prepareRecorderEarly = useCallback((trigger: VoiceWarmupTrigger) =>
+        voiceInput.current?.prepareRecorderEarly(trigger) ?? Promise.resolve(false), []);
+    const releasePreparedRecorder = useCallback(() =>
+        voiceInput.current?.releasePreparedRecorder() ?? Promise.resolve(), []);
+
+    useImperativeHandle(ref, () => ({
+        prepareRecorderEarly,
+        releasePreparedRecorder,
+    }), [prepareRecorderEarly, releasePreparedRecorder]);
+
     const focusIntoOverlay = useCallback(() => {
         const node = findNodeHandle(overlayFocusTarget.current);
         if (node != null) AccessibilityInfo.setAccessibilityFocus(node);
@@ -108,20 +135,30 @@ const VoiceTaskReviewModal = ({
         if (visible === previousVisible.current) return;
         previousVisible.current = visible;
 
-        transitionProgress.stopAnimation();
+        sheetTransition.stopAnimation();
+        backdropOpacity.stopAnimation();
         setIsTransitioning(true);
         onTransitioningChange(true);
 
         if (visible) {
-            resetVoiceState(initialReservationId);
-            transitionProgress.setValue(0);
+            resetVoiceState();
+            sheetTransition.setValue(0);
+            backdropOpacity.setValue(0);
             onVoiceTiming('overlay open animation started');
-            const animation = Animated.timing(transitionProgress, {
-                toValue: 1,
-                duration: 230,
-                easing: Easing.out(Easing.cubic),
-                useNativeDriver: true,
-            });
+            const animation = Animated.parallel([
+                Animated.timing(backdropOpacity, {
+                    toValue: 0.45,
+                    duration: 200,
+                    easing: Easing.out(Easing.cubic),
+                    useNativeDriver: true,
+                }),
+                Animated.timing(sheetTransition, {
+                    toValue: 1,
+                    duration: 250,
+                    easing: Easing.out(Easing.cubic),
+                    useNativeDriver: true,
+                }),
+            ]);
             animation.start(({ finished }) => {
                 if (!finished) return;
                 setIsTransitioning(false);
@@ -132,26 +169,34 @@ const VoiceTaskReviewModal = ({
             return () => animation.stop();
         }
 
-        const animation = Animated.timing(transitionProgress, {
-            toValue: 0,
-            duration: 200,
-            easing: Easing.in(Easing.cubic),
-            useNativeDriver: true,
-        });
+        const animation = Animated.parallel([
+            Animated.timing(backdropOpacity, {
+                toValue: 0,
+                duration: 190,
+                easing: Easing.in(Easing.cubic),
+                useNativeDriver: true,
+            }),
+            Animated.timing(sheetTransition, {
+                toValue: 0,
+                duration: 190,
+                easing: Easing.in(Easing.cubic),
+                useNativeDriver: true,
+            }),
+        ]);
         animation.start(({ finished }) => {
             if (!finished) return;
-            resetVoiceState(null);
+            resetVoiceState();
             setIsTransitioning(false);
             onTransitioningChange(false);
         });
         return () => animation.stop();
     }, [
         visible,
-        initialReservationId,
         onTransitioningChange,
         onVoiceTiming,
         resetVoiceState,
-        transitionProgress,
+        sheetTransition,
+        backdropOpacity,
         focusIntoOverlay,
     ]);
 
@@ -194,38 +239,10 @@ const VoiceTaskReviewModal = ({
 
 
     const prepareVoiceRecording = async (): Promise<string | null> => {
-        onVoiceTiming('modal reservation handoff started');
-        if (initialReservation.current) {
-            const reservationId = initialReservation.current;
-            initialReservation.current = null;
-            onVoiceTiming('modal reused the initial reservation');
-            return reservationId;
-        }
-
-        try {
-            const decision = await onReserveVoiceRequest();
-            if (!decision) return null;
-            if (!decision.allowed) {
-                onQuotaReached(decision);
-                return null;
-            }
-            if (!decision.reservationId) {
-                throw new Error('The voice request reservation was missing.');
-            }
-            onVoiceTiming('modal received a newly reserved request');
-            return decision.reservationId;
-        } catch (reservationError) {
-            if (isNetworkError(reservationError)) {
-                if (await isDeviceOffline()) {
-                    onNetworkUnavailable();
-                } else {
-                    setError(NETWORK_REQUEST_FAILED_MESSAGE);
-                }
-                return null;
-            }
-            setError(getErrorMessage(reservationError));
-            return null;
-        }
+        onVoiceTiming('local quota attempt handoff started');
+        const requestId = await onPrepareVoiceAttempt();
+        onVoiceTiming(`local quota attempt handoff completed (prepared=${Boolean(requestId)})`);
+        return requestId;
     };
 
     const handleTranscription = async (
@@ -328,6 +345,15 @@ const VoiceTaskReviewModal = ({
         onClose();
     }, [isSaving, onClose]);
 
+    const handleReservationDenied = useCallback((decision: VoiceUsageDecision) => {
+        if (isVoiceUsageLimitReason(decision.reason)) {
+            onQuotaReached(decision);
+        } else {
+            setError('This voice request expired. Please start a new recording.');
+        }
+        void handleClose();
+    }, [handleClose, onQuotaReached]);
+
     useEffect(() => {
         if (!visible) return;
         const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -339,7 +365,7 @@ const VoiceTaskReviewModal = ({
 
 
 
-    const overlayTranslateY = transitionProgress.interpolate({
+    const overlayTranslateY = sheetTransition.interpolate({
         inputRange: [0, 1],
         outputRange: [windowHeight, 0],
     });
@@ -353,27 +379,21 @@ const VoiceTaskReviewModal = ({
             style={styles.overlayRoot}
         >
             <Animated.View
+                pointerEvents={visible || isTransitioning ? 'auto' : 'none'}
+                style={[styles.backdrop, { opacity: backdropOpacity }]}
+            />
+            <Animated.View
                 style={[
-                    styles.backdrop,
-                    { transform: [{ translateY: overlayTranslateY }] },
+                    styles.sheet,
+                    {
+                        maxHeight: maxSheetHeight,
+                        paddingBottom: RH(
+                            tasks.length ? 10 : taskTheme.spacing.xl,
+                        ) + insets.bottom,
+                        transform: [{ translateY: overlayTranslateY }],
+                    },
                 ]}
             >
-                <View style={StyleSheet.absoluteFill} />
-                <View
-                    pointerEvents="none"
-                    style={[StyleSheet.absoluteFill, styles.dimmer]}
-                />
-                <Animated.View
-                    style={[
-                        styles.sheet,
-                        {
-                            maxHeight: maxSheetHeight,
-                            paddingBottom: RH(
-                                tasks.length ? 10 : taskTheme.spacing.xl,
-                            ) + insets.bottom,
-                        },
-                    ]}
-                >
                     <View style={styles.heading}>
                             <View
                                 ref={overlayFocusTarget}
@@ -425,28 +445,16 @@ const VoiceTaskReviewModal = ({
                                                     task.dueTime ? formatTime12Hour(task.dueTime) : null,
                                                 ].filter(Boolean).join(' · ')}
                                             </AppText>
-                                            {!task.dueDate && !task.dueTime && (
-                                                <AppButton
-                                                    style={[styles.editButton, styles.editButtonBelow]}
-                                                    onPress={() => setEditingTaskIndex(index)}
-                                                    accessibilityRole="button"
-                                                    accessibilityLabel={`Edit ${task.title}`}
-                                                >
-                                                    <AppText style={styles.editText}>Edit / set date time</AppText>
-                                                </AppButton>
-                                            )}
                                         </View>
                                         <View style={styles.taskActions}>
-                                            {(task.dueDate || task.dueTime) && (
-                                                <AppButton
-                                                    style={styles.editButton}
-                                                    onPress={() => setEditingTaskIndex(index)}
-                                                    accessibilityRole="button"
-                                                    accessibilityLabel={`Edit ${task.title}`}
-                                                >
-                                                    <AppText style={styles.editText}>Edit</AppText>
-                                                </AppButton>
-                                            )}
+                                            <AppButton
+                                                style={styles.editButton}
+                                                onPress={() => setEditingTaskIndex(index)}
+                                                accessibilityRole="button"
+                                                accessibilityLabel={`Edit ${task.title}`}
+                                            >
+                                                <AppText style={styles.editText}>Edit</AppText>
+                                            </AppButton>
                                             <AppButton
                                                 style={styles.removeButton}
                                                 onPress={() => handleRemoveTask(index)}
@@ -511,12 +519,16 @@ const VoiceTaskReviewModal = ({
                             ref={voiceInput}
                             autoStartAttempt={recordingAttempt}
                             onVoiceTiming={onVoiceTiming}
-                            onPrepareRecording={prepareVoiceRecording}
+                            onPrepareVoiceAttempt={prepareVoiceRecording}
+                            onStartVoiceReservation={onStartVoiceReservation}
+                            onEnsureVoiceReservation={onEnsureVoiceReservation}
+                            onReservationDenied={handleReservationDenied}
                             onTranscriptionComplete={handleTranscription}
                             onError={handleVoiceError}
                             onProcessingChange={setIsProcessing}
                             onRecordingChange={setIsRecording}
                             onStartingChange={setIsStarting}
+                            onRecorderInvalidated={onRecorderInvalidated}
                             autoStart={visible && !manualStartRequired && tasks.length === 0}
                             hideIdleButton={!manualStartRequired || tasks.length > 0}
                             disabled={busy && !isRecording}
@@ -559,7 +571,6 @@ const VoiceTaskReviewModal = ({
                                     : ''}
                         </AppText>
                     ) : null}
-                </Animated.View>
             </Animated.View>
         </View>
         {editingTaskIndex !== null ? (
@@ -574,7 +585,7 @@ const VoiceTaskReviewModal = ({
         ) : null}
         </>
     );
-};
+});
 
 const styles = StyleSheet.create({
     overlayRoot: {
@@ -587,13 +598,18 @@ const styles = StyleSheet.create({
         elevation: 1000,
     },
     backdrop: {
-        flex: 1,
-        justifyContent: 'flex-end',
-    },
-    dimmer: {
-        backgroundColor: 'rgba(20, 24, 34, 0.52)',
+        position: 'absolute',
+        top: 0,
+        right: 0,
+        bottom: 0,
+        left: 0,
+        backgroundColor: '#000',
     },
     sheet: {
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
         flexShrink: 1,
         borderTopLeftRadius: RS(taskTheme.radius.lg),
         borderTopRightRadius: RS(taskTheme.radius.lg),
@@ -763,9 +779,6 @@ const styles = StyleSheet.create({
         justifyContent: 'center',
         paddingHorizontal: RW(taskTheme.spacing.sm),
         borderRadius: RS(taskTheme.radius.sm),
-    },
-    editButtonBelow: {
-        alignSelf: 'flex-start',
     },
     editText: {
         color: taskTheme.colors.primary,

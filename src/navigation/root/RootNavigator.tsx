@@ -29,11 +29,16 @@ import {
 import { syncTasksForUser } from '../../core/storage/taskSyncService';
 import {
     hydrateAuthProfile,
+    ensureVoiceSession,
     initializeAuth,
     refreshAuthSession,
 } from '../../store/authThunks';
 import { selectAuth } from '../../store/slices/authSlice';
 import { useAppDispatch, useAppSelector } from '../../store/hooks';
+import {
+    hydrateVoiceQuota,
+    refreshVoiceQuota,
+} from '../../store/voiceQuotaThunks';
 
 export type RootStackParamList = {
     Onboarding: undefined;
@@ -46,7 +51,7 @@ const Stack = createNativeStackNavigator<RootStackParamList>();
 
 const RootNavigator = () => {
     const dispatch = useAppDispatch();
-    const { profile } = useAppSelector(selectAuth);
+    const { profile, session } = useAppSelector(selectAuth);
     const navigationRef = useNavigationContainerRef<RootStackParamList>();
     const [hasCompletedOnboarding, setHasCompletedOnboarding] = useState<boolean | null>(null);
     const [onboardingStorageError, setOnboardingStorageError] = useState(false);
@@ -177,6 +182,26 @@ const RootNavigator = () => {
         });
     }, [dispatch]);
 
+    const voiceQuotaUserId = session?.user.id ?? profile?.userId ?? null;
+
+    useEffect(() => {
+        if (!voiceQuotaUserId) return;
+        void dispatch(hydrateVoiceQuota(voiceQuotaUserId));
+    }, [dispatch, voiceQuotaUserId]);
+
+    useEffect(() => {
+        const sessionUserId = session?.user.id;
+        if (!sessionUserId) return;
+
+        void dispatch(refreshVoiceQuota(sessionUserId, true));
+        const subscription = AppState.addEventListener('change', state => {
+            if (state === 'active') {
+                void dispatch(refreshVoiceQuota(sessionUserId));
+            }
+        });
+        return () => subscription.remove();
+    }, [dispatch, session?.user.id, session?.user.is_anonymous]);
+
     const userId = profile && !profile.isAnonymous
         ? profile.userId
         : null;
@@ -301,6 +326,16 @@ const RootNavigator = () => {
                                     screen: 'HomeFlow',
                                     params: { screen: 'Home' },
                                 });
+                                void dispatch(ensureVoiceSession())
+                                    .then(createdSession => dispatch(
+                                        refreshVoiceQuota(createdSession.user.id, true),
+                                    ))
+                                    .catch(error => {
+                                        console.error(
+                                            '[Voice quota] Could not bootstrap a guest session.',
+                                            error,
+                                        );
+                                    });
                             }}
                         />
                     )}
