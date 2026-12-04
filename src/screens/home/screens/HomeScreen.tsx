@@ -64,6 +64,8 @@ import {
 import {
     isNetworkError,
     isInternetAvailable,
+    isDeviceOffline,
+    NETWORK_REQUEST_FAILED_MESSAGE,
 } from '../../../core/network/internetAccess';
 
 const sectionOrder: TaskDateLabel[] = ['Overdue', 'Today', 'Tomorrow', 'Upcoming', 'No Date'];
@@ -227,6 +229,7 @@ const HomeScreen = () => {
     const [isSavingTask, setIsSavingTask] = useState(false);
     const [isCreateTaskOpen, setIsCreateTaskOpen] = useState(false);
     const [isVoiceModalOpen, setIsVoiceModalOpen] = useState(false);
+    const [isVoiceOverlayTransitioning, setIsVoiceOverlayTransitioning] = useState(false);
     const [isInternetRequiredOpen, setIsInternetRequiredOpen] = useState(false);
     const [voiceReservationId, setVoiceReservationId] = useState<string | null>(null);
     const [voiceQuotaNotice, setVoiceQuotaNotice] = useState<{
@@ -252,6 +255,42 @@ const HomeScreen = () => {
     const microphoneTargetRef = useRef<React.ElementRef<typeof View>>(null);
     const createTaskTargetRef = useRef<React.ElementRef<typeof View>>(null);
     const isPreparingVoiceRef = useRef(false);
+    const voiceTimingStartRef = useRef<number | null>(null);
+    const voiceOpenRequestedAtRef = useRef<number | null>(null);
+    const voiceInputReadyRef = useRef(false);
+    const logVoiceTiming = useCallback((label: string) => {
+        const now = Date.now();
+        if (label === 'VoiceInputButton mounted') {
+            voiceInputReadyRef.current = true;
+            const openRequestedAt = voiceOpenRequestedAtRef.current;
+            if (openRequestedAt !== null) {
+                console.log(
+                    `[VOICE_TIMING] open-request-to-VoiceInputButton-ready=${now - openRequestedAt}ms`,
+                );
+                voiceOpenRequestedAtRef.current = null;
+            }
+        } else if (label === 'voice modal open requested') {
+            voiceOpenRequestedAtRef.current = now;
+        } else if (label === 'VoiceInputButton ready') {
+            const openRequestedAt = voiceOpenRequestedAtRef.current;
+            if (openRequestedAt !== null) {
+                console.log(
+                    `[VOICE_TIMING] open-request-to-VoiceInputButton-ready=${now - openRequestedAt}ms`,
+                );
+                voiceOpenRequestedAtRef.current = null;
+            }
+        }
+
+        const startedAt = voiceTimingStartRef.current;
+        if (startedAt === null) return;
+
+        const elapsedMs = now - startedAt;
+        console.log(`[VOICE_TIMING] ${label} +${elapsedMs}ms`);
+        if (label === 'recording started') {
+            console.log(`[VOICE_TIMING] tap-to-record total=${elapsedMs}ms`);
+            voiceTimingStartRef.current = null;
+        }
+    }, []);
 
     const measureTourTarget = useCallback((
         target: 'microphone' | 'createTask',
@@ -512,25 +551,42 @@ const HomeScreen = () => {
         setIsInternetRequiredOpen(true);
     }, []);
 
-    const ensureVoiceInternet = useCallback(async (): Promise<boolean> => {
+    const ensureVoiceInternet = useCallback(async (
+        timingLabel = 'Voice internet check',
+    ): Promise<boolean> => {
+        logVoiceTiming(`${timingLabel} started`);
         const available = await isInternetAvailable();
-        if (!available) showInternetRequiredSheet();
+        logVoiceTiming(`${timingLabel} completed (available=${available})`);
+        if (!available) {
+            logVoiceTiming(`${timingLabel} device-offline check started`);
+            const deviceOffline = await isDeviceOffline();
+            logVoiceTiming(`${timingLabel} device-offline check completed (offline=${deviceOffline})`);
+            if (deviceOffline) {
+                showInternetRequiredSheet();
+            } else {
+                Alert.alert('Connection issue', NETWORK_REQUEST_FAILED_MESSAGE);
+            }
+        }
         return available;
-    }, [showInternetRequiredSheet]);
+    }, [logVoiceTiming, showInternetRequiredSheet]);
 
     const reserveVoiceUse = useCallback(async (): Promise<VoiceUsageDecision | null> => {
-        if (!await ensureVoiceInternet()) return null;
-        return reserveVoiceRequest();
-    }, [ensureVoiceInternet]);
+        if (!await ensureVoiceInternet('Reservation connectivity check')) return null;
+        return reserveVoiceRequest(logVoiceTiming);
+    }, [ensureVoiceInternet, logVoiceTiming]);
     const handleConfirmVoiceTasks = async (tasks: ExtractedTask[]) => addTasks(tasks);
     const handleVoicePress = async () => {
-        if (!await ensureVoiceInternet()) return;
+        voiceTimingStartRef.current = Date.now();
+        logVoiceTiming('home voice button tapped');
+        if (!await ensureVoiceInternet('Tap connectivity check')) return;
         if (isPreparingVoiceRef.current) return;
 
         isPreparingVoiceRef.current = true;
         setIsPreparingVoice(true);
         try {
+            logVoiceTiming('ensureVoiceSession started');
             await dispatch(ensureVoiceSession());
+            logVoiceTiming('ensureVoiceSession completed');
             const decision = await reserveVoiceUse();
             if (!decision) return;
             if (!decision.allowed) {
@@ -542,10 +598,19 @@ const HomeScreen = () => {
             }
             setVoiceReservationId(decision.reservationId);
             setIsVoiceModalOpen(true);
+            logVoiceTiming('voice modal open requested');
+            if (voiceInputReadyRef.current) logVoiceTiming('VoiceInputButton ready');
         } catch (error) {
             console.error('Could not prepare a reserved voice request.', error);
             if (isNetworkError(error)) {
-                showInternetRequiredSheet();
+                logVoiceTiming('reservation error device-offline check started');
+                const deviceOffline = await isDeviceOffline();
+                logVoiceTiming(`reservation error device-offline check completed (offline=${deviceOffline})`);
+                if (deviceOffline) {
+                    showInternetRequiredSheet();
+                } else {
+                    Alert.alert('Connection issue', NETWORK_REQUEST_FAILED_MESSAGE);
+                }
             } else {
                 Alert.alert('Could not start voice input', getErrorMessage(error));
             }
@@ -632,7 +697,17 @@ const HomeScreen = () => {
 
 
     return (
-        <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
+        <View style={styles.screenRoot}>
+        <SafeAreaView
+            edges={['top', 'left', 'right']}
+            style={styles.safeArea}
+            accessibilityElementsHidden={isVoiceModalOpen || isVoiceOverlayTransitioning}
+            importantForAccessibility={
+                isVoiceModalOpen || isVoiceOverlayTransitioning
+                    ? 'no-hide-descendants'
+                    : 'auto'
+            }
+        >
             <KeyboardAvoidingView
                 style={styles.flex}
                 behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -794,18 +869,6 @@ const HomeScreen = () => {
                 onCancel={() => setIsMoveOverdueModalOpen(false)}
                 onMove={handleMoveSelectedTasks}
             />
-            <VoiceTaskReviewModal
-                key={voiceReservationId ?? 'voice-no-reservation'}
-                visible={isVoiceModalOpen}
-                initialReservationId={voiceReservationId}
-                onReserveVoiceRequest={reserveVoiceUse}
-                onNetworkUnavailable={showInternetRequiredSheet}
-                onQuotaReached={decision => {
-                    setVoiceQuotaNotice(getVoiceUsageLimitNotice(decision));
-                }}
-                onClose={() => setIsVoiceModalOpen(false)}
-                onConfirm={handleConfirmVoiceTasks}
-            />
             <InternetRequiredSheet
                 visible={isInternetRequiredOpen}
                 onClose={() => setIsInternetRequiredOpen(false)}
@@ -845,11 +908,29 @@ const HomeScreen = () => {
                 }}
             />
         </SafeAreaView>
+        <VoiceTaskReviewModal
+            visible={isVoiceModalOpen}
+            initialReservationId={voiceReservationId}
+            onVoiceTiming={logVoiceTiming}
+            onTransitioningChange={setIsVoiceOverlayTransitioning}
+            onReserveVoiceRequest={reserveVoiceUse}
+            onNetworkUnavailable={showInternetRequiredSheet}
+            onQuotaReached={decision => {
+                setVoiceQuotaNotice(getVoiceUsageLimitNotice(decision));
+            }}
+            onClose={() => setIsVoiceModalOpen(false)}
+            onConfirm={handleConfirmVoiceTasks}
+        />
+        </View>
     );
 };
 
 
 const styles = StyleSheet.create({
+    screenRoot: {
+        flex: 1,
+        position: 'relative',
+    },
     safeArea: {
         flex: 1,
         backgroundColor: taskTheme.colors.background,

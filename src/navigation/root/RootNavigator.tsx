@@ -219,19 +219,20 @@ const RootNavigator = () => {
                 return;
             }
 
+            // TEMP-TEST: Preserve the reachability-based offline timer for rollback.
             // Connected, but reachability says false: on cellular this is
             // often a transient validation delay, not a real outage.
             // Wait a few seconds before actually marking offline, in case
             // a newer event clears it first.
-            if (state.isConnected === true && state.isInternetReachable === false) {
-                clearOfflineTimer();
-                offlineTimer = setTimeout(() => {
-                    isOnline = false;
-                }, 4000);
-                return;
-            }
+            // if (state.isConnected === true && state.isInternetReachable === false) {
+            //     clearOfflineTimer();
+            //     offlineTimer = setTimeout(() => {
+            //         isOnline = false;
+            //     }, 4000);
+            //     return;
+            // }
 
-            // Connected and reachable (or reachability unknown/null) — online.
+            // TEMP-TEST: Treat every state except isConnected === false as online.
             clearOfflineTimer();
             isOnline = true;
             if (isOnline && !wasOnline) sync();

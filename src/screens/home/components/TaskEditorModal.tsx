@@ -28,7 +28,7 @@ import {
 } from '../../../core/permissions/permissionService';
 
 interface TaskEditorModalProps {
-    task: Task | null;
+    task: Task | ExtractedTask | null;
     visible: boolean;
     saving: boolean;
     modalTitle?: string;

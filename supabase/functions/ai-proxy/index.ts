@@ -912,28 +912,34 @@ export default {
 
             const contentLength = Number(request.headers.get('content-length') ?? 0);
             if (contentLength > MAX_JSON_BODY_BYTES) {
-                return complete(jsonResponse({ error: {
-                    message: 'The request is too large.',
-                    code: 'REQUEST_TOO_LARGE',
-                } }, 413));
+                return complete(jsonResponse({
+                    error: {
+                        message: 'The request is too large.',
+                        code: 'REQUEST_TOO_LARGE',
+                    }
+                }, 413));
             }
 
             const requestBody = await readBodyWithinLimit(request, MAX_JSON_BODY_BYTES);
             if (!requestBody) {
-                return complete(jsonResponse({ error: {
-                    message: 'The request is too large.',
-                    code: 'REQUEST_TOO_LARGE',
-                } }, 413));
+                return complete(jsonResponse({
+                    error: {
+                        message: 'The request is too large.',
+                        code: 'REQUEST_TOO_LARGE',
+                    }
+                }, 413));
             }
 
             let body: unknown;
             try {
                 body = JSON.parse(new TextDecoder().decode(requestBody));
             } catch {
-                return complete(jsonResponse({ error: {
-                    message: 'The task extraction request is invalid JSON.',
-                    code: 'INVALID_JSON',
-                } }, 400));
+                return complete(jsonResponse({
+                    error: {
+                        message: 'The task extraction request is invalid JSON.',
+                        code: 'INVALID_JSON',
+                    }
+                }, 400));
             }
 
             if (isVoiceReservationRequest(body)) {
@@ -945,10 +951,12 @@ export default {
             }
 
             if (!isTaskRequest(body)) {
-                return complete(jsonResponse({ error: {
-                    message: 'The task extraction request is invalid or missing required fields.',
-                    code: 'INVALID_TASK_REQUEST',
-                } }, 400));
+                return complete(jsonResponse({
+                    error: {
+                        message: 'The task extraction request is invalid or missing required fields.',
+                        code: 'INVALID_TASK_REQUEST',
+                    }
+                }, 400));
             }
 
             return complete(await extractTasks(

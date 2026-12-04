@@ -19,6 +19,7 @@ export interface VoiceInputHandle {
 }
 
 interface VoiceInputProps {
+    onVoiceTiming: (label: string) => void;
     onPrepareRecording: () => Promise<string | null>;
     onTranscriptionComplete: (
         text: string,
@@ -30,11 +31,13 @@ interface VoiceInputProps {
     onRecordingChange?: (recording: boolean) => void;
     onStartingChange?: (starting: boolean) => void;
     autoStart?: boolean;
+    autoStartAttempt?: number;
     hideIdleButton?: boolean;
     disabled: boolean;
 }
 
 export const VoiceInputButton = forwardRef<VoiceInputHandle, VoiceInputProps>(({
+    onVoiceTiming,
     onTranscriptionComplete,
     onPrepareRecording,
     onError,
@@ -42,13 +45,15 @@ export const VoiceInputButton = forwardRef<VoiceInputHandle, VoiceInputProps>(({
     onRecordingChange,
     onStartingChange,
     autoStart = false,
+    autoStartAttempt = 0,
     hideIdleButton = false,
     disabled,
 }: VoiceInputProps, ref) => {
     const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
     const [isRecording, setIsRecording] = useState<boolean>(false);
     const [isTranscribing, setIsTranscribing] = useState<boolean>(false);
-    const hasAutoStarted = useRef(false);
+    const wasAutoStartActive = useRef(false);
+    const lastAutoStartAttempt = useRef<number | null>(null);
     const cancelled = useRef(false);
     const recording = useRef(false);
     const starting = useRef(false);
@@ -56,31 +61,45 @@ export const VoiceInputButton = forwardRef<VoiceInputHandle, VoiceInputProps>(({
     const startOperation = useRef<Promise<void> | null>(null);
     const abortController = useRef<AbortController | null>(null);
 
+    useEffect(() => {
+        onVoiceTiming('VoiceInputButton mounted');
+    }, [onVoiceTiming]);
+
     const startRecording = useCallback(async () => {
         if (disabled || starting.current || recording.current) return;
         starting.current = true;
         cancelled.current = false;
         onStartingChange?.(true);
         try {
+            onVoiceTiming('reservation handoff started');
             const reservationId = await onPrepareRecording();
+            onVoiceTiming('reservation handoff completed');
             if (cancelled.current || !reservationId) return;
             activeReservationId.current = reservationId;
 
+            onVoiceTiming('requestMicrophonePermission started');
             const permissionGranted = await requestMicrophonePermission(true);
+            onVoiceTiming(`requestMicrophonePermission completed (granted=${permissionGranted})`);
             if (cancelled.current) return;
             if (!permissionGranted) {
                 onError('Microphone permission was not granted. Enable it in device settings to record voice input.');
                 return;
             }
 
+            onVoiceTiming('setAudioModeAsync started');
             await setAudioModeAsync({
                 allowsRecording: true,
                 playsInSilentMode: true,
             });
+            onVoiceTiming('setAudioModeAsync completed');
             if (cancelled.current) return;
+            onVoiceTiming('prepareToRecordAsync started');
             await audioRecorder.prepareToRecordAsync();
+            onVoiceTiming('prepareToRecordAsync completed');
             if (cancelled.current) return;
             audioRecorder.record();
+            onVoiceTiming('audioRecorder.record() returned');
+            onVoiceTiming('recording started');
             recording.current = true;
             setIsRecording(true);
             onRecordingChange?.(true);
@@ -99,6 +118,7 @@ export const VoiceInputButton = forwardRef<VoiceInputHandle, VoiceInputProps>(({
         audioRecorder,
         disabled,
         onError,
+        onVoiceTiming,
         onPrepareRecording,
         onRecordingChange,
         onStartingChange,
@@ -113,10 +133,18 @@ export const VoiceInputButton = forwardRef<VoiceInputHandle, VoiceInputProps>(({
     }, [startRecording]);
 
     useEffect(() => {
-        if (!autoStart || hasAutoStarted.current) return;
-        hasAutoStarted.current = true;
+        if (!autoStart) {
+            wasAutoStartActive.current = false;
+            return;
+        }
+        if (
+            wasAutoStartActive.current
+            && lastAutoStartAttempt.current === autoStartAttempt
+        ) return;
+        wasAutoStartActive.current = true;
+        lastAutoStartAttempt.current = autoStartAttempt;
         beginRecording();
-    }, [autoStart, beginRecording]);
+    }, [autoStart, autoStartAttempt, beginRecording]);
 
     const cancelRecording = useCallback(async () => {
         cancelled.current = true;

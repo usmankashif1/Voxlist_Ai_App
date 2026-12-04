@@ -2,6 +2,7 @@ import { File } from 'expo-file-system';
 import { getSupabaseClient } from '../auth/supabase';
 import { ensureInternetAvailable } from '../network/internetAccess';
 import { getFunctionErrorMessage } from './edgeFunctionError';
+import { invokeVoiceFunctionWithRetry } from './voiceFunctionRetry';
 
 interface TranscriptionResponse {
     text?: string;
@@ -21,12 +22,15 @@ export const transcribeAudioWithGroq = async (
     formData.append('reservationId', reservationId);
     formData.append('file', new File(audioUri), 'recording.m4a');
 
-    const { data, error } = await getSupabaseClient().functions.invoke<TranscriptionResponse>(
-        'ai-proxy',
-        {
-            body: formData,
-            signal,
-        },
+    const { data, error } = await invokeVoiceFunctionWithRetry(
+        () => getSupabaseClient().functions.invoke<TranscriptionResponse>(
+            'ai-proxy',
+            {
+                body: formData,
+                signal,
+            },
+        ),
+        signal,
     );
 
     if (error) {

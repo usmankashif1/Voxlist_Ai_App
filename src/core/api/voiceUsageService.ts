@@ -1,6 +1,7 @@
 import { getSupabaseClient } from '../auth/supabase';
 import { ensureInternetAvailable } from '../network/internetAccess';
 import { getFunctionErrorMessage } from './edgeFunctionError';
+import { invokeVoiceFunctionWithRetry } from './voiceFunctionRetry';
 
 export type VoiceUsageReason = 'daily_global' | 'daily_user' | 'per_minute';
 
@@ -47,12 +48,24 @@ const isVoiceUsageDecision = (value: unknown): value is VoiceUsageDecision =>
         ? isUuid(value.reservationId) && value.reason === null
         : value.reservationId === null && isVoiceUsageReason(value.reason));
 
-export const reserveVoiceRequest = async (): Promise<VoiceUsageDecision> => {
-    await ensureInternetAvailable();
-    const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
-        'ai-proxy',
-        { body: { action: 'reserve-voice-request' } },
-    );
+export const reserveVoiceRequest = async (
+    onTiming?: (label: string) => void,
+): Promise<VoiceUsageDecision> => {
+    onTiming?.('reserveVoiceRequest connectivity check started');
+    try {
+        await ensureInternetAvailable();
+    } finally {
+        onTiming?.('reserveVoiceRequest connectivity check completed');
+    }
+    onTiming?.('reserveVoiceRequest ai-proxy call started');
+    const { data, error } = await invokeVoiceFunctionWithRetry(
+        () => getSupabaseClient().functions.invoke<unknown>(
+            'ai-proxy',
+            { body: { action: 'reserve-voice-request' } },
+        ),
+    ).finally(() => {
+        onTiming?.('reserveVoiceRequest ai-proxy call completed');
+    });
 
     if (error) {
         throw new Error(await getFunctionErrorMessage(

@@ -2,6 +2,7 @@ import type { CurrentDateTimeContext } from '../utils/dateTime';
 import { getSupabaseClient } from '../auth/supabase';
 import { ensureInternetAvailable } from '../network/internetAccess';
 import { getFunctionErrorMessage } from './edgeFunctionError';
+import { invokeVoiceFunctionWithRetry } from './voiceFunctionRetry';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -68,17 +69,20 @@ export const generateTaskCandidates = async (
     }
 
     await ensureInternetAvailable();
-    const { data, error } = await getSupabaseClient().functions.invoke<unknown>(
-        'ai-proxy',
-        {
-            body: {
-                action: 'extract-tasks',
-                transcription: transcription.trim(),
-                currentDateTime,
-                reservationId,
+    const { data, error } = await invokeVoiceFunctionWithRetry(
+        () => getSupabaseClient().functions.invoke<unknown>(
+            'ai-proxy',
+            {
+                body: {
+                    action: 'extract-tasks',
+                    transcription: transcription.trim(),
+                    currentDateTime,
+                    reservationId,
+                },
+                signal,
             },
-            signal,
-        },
+        ),
+        signal,
     );
 
     if (error) {
